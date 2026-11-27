@@ -412,8 +412,9 @@ def spatial_matches(registered: dict, query: dict, c: Config):
     return matches
 
 
-def compare_tiles(registered: dict, query: dict, c: Config) -> dict:
-    matches = spatial_matches(registered, query, c)
+def compare_tiles(registered: dict, query: dict, c: Config, backend=None) -> dict:
+    """backend：None ならCPU版。gpu_match.MatchBackend ならGPUで対応探索・一致割合を計算（結果は同じ）。"""
+    matches = (backend.spatial_matches if backend else spatial_matches)(registered, query, c)
     src = np.asarray([registered["points"][m.queryIdx] for m in matches], np.float64).reshape(-1, 2)
     dst = np.asarray([query["points"][m.trainIdx] for m in matches], np.float64).reshape(-1, 2)
     _, mask, info = paper_ransac(src, dst, base_config(c))
@@ -426,7 +427,7 @@ def compare_tiles(registered: dict, query: dict, c: Config) -> dict:
         sane = bool(np.isfinite(projected).all()
                     and np.linalg.norm(projected - corners, axis=1).max()
                     <= c.max_residual_corner_shift_ratio * c.tile_size)
-    validation = validate_alignment(registered["points"], registered["descriptors"],
+    validation = (backend.validate_alignment if backend else validate_alignment)(registered["points"], registered["descriptors"],
         query["points"], query["descriptors"], homography if sane else None,
         (c.tile_size, c.tile_size), base_config(c))
     return {"score": validation["fraction"], "success": bool(validation["success"]),

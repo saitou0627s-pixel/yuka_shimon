@@ -78,6 +78,7 @@ try:
         Config as TileConfig, order_quad, parse_quad, require_inside,
         detect_tile_quads, compare_tiles, rotate_features, draw_pair,
     )
+    from gpu_match import make_backend, describe as describe_backend
 except ImportError as exc:
     print("OpenCV・NumPyと、同じフォルダのstep3_senko_saigen.py・最新版step4_teian.pyが必要です。")
     print(exc)
@@ -560,7 +561,8 @@ def run_condition(db_pools, query_pools, keep: float, c: Config, output: Path, a
         for di, registered in enumerate(selected_db):
             selected = None
             for turns, query in enumerate(query_rotations):
-                report = compare_tiles(registered, query, matching_config(c))
+                report = compare_tiles(registered, query, matching_config(c),
+                                       backend=getattr(args, "match_backend", None))
                 rank = (report["score"], report["inliers"])
                 if selected is None or rank > selected["rank"]:
                     selected = {"rank": rank, "report": report, "query": query, "turns": turns}
@@ -744,6 +746,7 @@ def run_sweep(args, runtime: Config) -> list[dict]:
         "source_sha256": hashlib.sha256(resolve_path(args.satsuei).read_bytes()).hexdigest(),
         "opencv_version": cv2.__version__, "numpy_version": np.__version__,
         "python_version": sys.version.split()[0],
+        "matching_device": describe_backend(getattr(args, "match_backend", None)),
         "db_load_seconds_shared": db_load_seconds,
         "query_preprocess_seconds_shared": query_preprocess_seconds,
         "elapsed_seconds_total": elapsed, "conditions": results, "warnings": warnings,
@@ -752,6 +755,7 @@ def run_sweep(args, runtime: Config) -> list[dict]:
     lines = ["床指紋：目地上特徴点の使用率比較", f"撮影画像：{args.satsuei}",
              f"照合対象：登録済み{len(db_sources)}階区分・{len(db_pools)}タイル（全件比較）",
              f"四隅指定：{detection['mode']}", f"目地領域：四辺から両側{c.grout_half_width}px",
+             f"照合の計算：{describe_backend(getattr(args, 'match_backend', None))}",
              f"共有のDB読込：{db_load_seconds:.2f}秒 / 撮影補正・候補抽出・診断保存：{query_preprocess_seconds:.2f}秒",
              "使用率 / 推定位置（階・地点・タイル） / 選択点分母の一致割合 / 固定点分母の一致割合 / 撮影目地点数 / 照合秒"]
     for row in results:
@@ -823,6 +827,14 @@ def self_test() -> None:
         assert first["predicted_location"] == second["predicted_location"]
         assert first["score_percent"] == second["score_percent"] and second["correct_identification"] == 0
         assert (root / "使用100" / "matches_after_ransac.jpg").is_file()
+        # GPU版と同じ計算（numpy）で照合しても、全タイルの結果がCPU版と同じになること。
+        args.match_backend = make_backend("numpy")
+        args.expected_db = 1
+        same_calc = run_condition(loaded, [qpool], 100, c, root / "使用100_GPU方式", args)
+        del args.match_backend
+        ignore = {"matching_seconds", "selection_seconds", "elapsed_seconds", "output"}
+        assert {k: v for k, v in same_calc.items() if k not in ignore} == \
+               {k: v for k, v in first.items() if k not in ignore}, "GPU方式の照合結果がCPU版と違います。"
         # 同じ地点・タイル番号を持つ2階分のキャッシュ。複製は自己テストの一時領域だけ。
         import shutil
         other_cache = root / "別階DB"
@@ -920,6 +932,8 @@ def main() -> None:
     parser.add_argument("--expected-floor", type=int, help="採点専用の正解階。省略しても全階の推定は可能。候補の絞り込みには使わない")
     parser.add_argument("--expected-tile", type=int, choices=(1, 2, 3, 4), help="採点専用の正解タイル番号")
     parser.add_argument("--output", help="新規の結果フォルダ。省略時は日時付き")
+    parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu",
+                        help="照合の対応探索・一致割合をGPU（CuPy）で計算する。結果はCPUと同じ（gpu_match.py参照）")
     args = parser.parse_args()
     c = Config(tile_size=args.tile_size, context=args.context, grout_half_width=args.grout_half_width,
                features_per_tile=args.features_per_tile, fast_threshold=args.fast_threshold,
@@ -942,6 +956,8 @@ def main() -> None:
         if args.expected_tile is not None and args.expected_db is None:
             raise ValueError("expected-tileを使う場合はexpected-dbも指定してください。")
         if args.sweep:
+            args.match_backend = make_backend(args.device)
+            print(f"照合の計算：{describe_backend(args.match_backend)}", flush=True)
             run_sweep(args, c)
         else:
             output = resolve_path(args.output) if args.output else BASE_DIR / "kekka" / (
