@@ -16,7 +16,7 @@
 * 名前の書き分け：「4_4」「satsuei4_4」は撮影画像（4階地点4で照合用に撮った写真）。「4-4」や「4階・地点4・タイル4」は登録DBのタイル（地点4の2×2のうちタイル4＝右下）。タイル番号は1=左上、2=右上、3=左下、4=右下。
 * ゼミの進捗資料は大学OneDriveの yuka_shimon_data/slides にある（GitHubでは管理しない）。
 * 実行の方針（2026年11月27日、ユーザーの決定）：検出・DB作成・照合などの処理はすべて学校のWindowsで行う。Macはコードの読み書きだけに使う。処理時間を比べるため、PCを混ぜないこと。9.8の240タイルの結果はMacで実行したものなので、論文用の処理時間はWindowsで測り直す。
-* GPU照合（2026年11月27日、先生の提案で追加）：step4_teian_grout.py --sweep と step4_auto_grout.py --run-sweep に --device gpu（既定は cpu）を付けると、照合の重い2処理をGPU（CuPy）で計算する。結果はCPU版と完全に同じになるように作ってあり、Macで合成データ（GPUと同じ計算をnumpyで実行）による一致を確認済み。実際のGPUでの動作・速度は未確認。学校PCにNVIDIAのGPUがあるかも未確認。手順は13章の「GPU照合」。
+* GPU照合（2026年11月27日、先生の提案で追加）：step4_teian_grout.py --sweep と step4_auto_grout.py --run-sweep に --device gpu（既定は cpu）を付けると、照合の重い2処理をGPU（CuPy）で計算する。2026年12月1日に学校のWindows（NVIDIA GeForce RTX 4070 Ti）で動作を確認：280タイル×5条件の照合が CPU 約288秒 → GPU 約36秒（照合部分は1条件あたり52〜62秒 → 5.6〜8.4秒）、結果はCPU版とバイト単位で同一（9.10）。以後の照合は --device gpu を使ってよい。
 
 記述は以下の状態を区別する。
 
@@ -767,6 +767,23 @@ satsuei8-10	×（4階地点7）	×（5階地点9）	×（4階地点7）	×（4�
 * another2：第1候補が床ではなく窓（ガラスの手すり）の枠だった。75%・25%は no_match、100%・50%・0%は6.2〜7.4%で誤受理。床の照合ではないため棄却評価としては参考程度。
 * 棄却評価は、未登録の床で自動検出が通る写真（正面寄り、壁や窓を入れない）か、四隅の手動指定（step4_teian_grout.py --satsuei-points）でやり直す必要がある。
 
+9.10 2026年12月1日：GPU照合とCPU照合の時間比較（学校のWindows）
+
+同じPC（学校のWindows、GPUは NVIDIA GeForce RTX 4070 Ti）で、satsuei6-1・同じ四隅（9.9の自動検出の第1候補）・DB280タイル・5条件の step4_teian_grout.py --sweep を、--device cpu で1回、--device gpu で2回実行した（GPUの1回目は準備時間を含むため、比較は2回目）。結果は kekka/gpu_benchmark_20261201/{cpu,gpu1,gpu2}。
+
+使用率	CPU照合時間	GPU照合時間（2回目）
+100%	62.4秒	8.4秒
+75%	59.2秒	7.5秒
+50%	56.5秒	6.9秒
+25%	54.5秒	6.2秒
+0%	52.1秒	5.6秒
+全体（5条件、DB読込等を含む）	287.7秒	36.0秒（1回目は39.2秒）
+
+* 照合時間（matching_seconds）は約7〜9倍短くなった。
+* 全条件の all_tile_results.csv（280タイル分の一致割合・インライア数・RANSAC試行回数など）がCPU版とバイト単位で同一だった。推定位置・一致割合などの結果は変わらない。
+* 目地使用率を下げるほど照合時間が短くなる傾向は、CPU・GPUのどちらでも見られる。
+* 1回の測定。論文用の処理時間は、同じPCで繰り返し測って平均とばらつきを出すこと（優先9）。
+
 10. 直近の自動タイル検出実験
 
 10.1 新しい画像で検出できない問題
@@ -962,6 +979,8 @@ Windowsでの手順：
 3. python gpu_match.py --self-test --gpu を実行し、全組が「一致」になることを確認する（--gpu を付けないとnumpyで同じ計算を検査する）。
 4. 同じ撮影画像・同じ四隅で --device cpu と --device gpu を1回ずつ実行し、sweep_summary.csv の照合時間（matching_seconds）を比べる。推定位置・一致割合などの結果が完全に同じかも確認する。sweep_summary.txt と experiment.json の「照合の計算」「matching_device」にどちらで計算したかが記録される。初回はGPUの準備に時間がかかるので、時間は2回目以降で比べる。
 5. 結果（GPUの機種、CPU版とGPU版の照合時間、結果の一致）をこの章と9章に追記する。論文では同じWindows PCでのCPU版とGPU版の比較として書く。
+
+2026年12月1日に上の手順を学校のWindowsで実施（結果は9.10）。nvidia-smi の表示は「CUDA UMD Version: 13.3」（GPUは GeForce RTX 4070 Ti、ドライバ 610.88）。cupy-cuda13x だけでは「Failed to find CUDA headers」で計算できず、python -m pip install "cupy-cuda13x[ctk]" で動いた（CuPy 14.2.0）。gpu_match.py --self-test --gpu は10組すべて一致（準備後は1組あたりCPU約60ms・GPU約8ms。1組目はGPUの準備で約13秒）。
 
 注意：このとき step4_teian.py・step4_teian_grout.py・step4_auto_grout.py を変更したため、step4_rebuild_grout_db_v2.py の依存コードのハッシュが変わった。変更前に --check-db した計画があれば、--build-db の前に --check-db をやり直す。作成済みのDB（grout_cache_floor*）はそのまま使える。
 
