@@ -78,6 +78,8 @@ class Config:
     score_margin: float = 0.05  # 検出スコアの差（確率ではない）。暫定値。
     wall_check: bool = False  # 辺の外側が床かを調べ、壁・幅木に接する候補を除く（既定はオフ）
     wall_texture: float = 0.45  # 辺の外側の細かな模様の量（画像全体の中央値に対する比）の下限。暫定値。
+    multi_cell_check: bool = False  # 縦か横が格子の何マス分かを推定し、明らかな2枚分以上の候補を除く（既定はオフ）
+    max_cell_ratio: float = 1.8  # これ以上のマス数の候補を除く。暫定値（HANDOVER 9.14・9.15の15枚で決めた）
 
 
 def path_of(value: str) -> Path:
@@ -518,6 +520,62 @@ def prepare_detection_gray(work: np.ndarray, c: Config):
     return gray, details, seconds
 
 
+def cell_ratios(records, families, vps, quads):
+    """各候補の縦・横が格子の何マス分かを推定する（--multi-cell-check 用。HANDOVER 9.14）。
+
+    2つの消失点でアフィン補正すると同じ方向の目地は平行・等間隔になる。各方向の目地線を1次元の位置に並べ、
+    最大間隔の10%以内の線を1本にまとめ、隣り合う間隔のうち他の間隔と最も多く一致する（±12%）ものを1マスとする。
+    候補の辺の間隔をその1マスで割った値を返す。推定できない候補は None。
+    """
+    if len(families) != 2 or len(vps) != 2:
+        return [None] * len(quads)
+    linf = np.cross(np.asarray(vps[0], float), np.asarray(vps[1], float))
+    try:
+        to_rectified = np.linalg.inv(np.array([[1, 0, 0], [0, 1, 0], linf])).T
+    except np.linalg.LinAlgError:
+        return [None] * len(quads)
+
+    def rectified(line):
+        l = to_rectified @ np.asarray(line, float)
+        n = np.linalg.norm(l[:2])
+        return l[:2] / n, l[2] / n
+
+    directions, clusters = [], []
+    for family in families:
+        d0, _ = rectified(records[family[0]]["line"])
+        directions.append(d0)
+        offsets = []
+        for i in family:
+            d, o = rectified(records[i]["line"])
+            offsets.append(float(np.sign(d @ d0) * o))
+        offsets.sort()
+        largest = max(np.diff(offsets)) if len(offsets) > 1 else 0.
+        groups = [[offsets[0]]]
+        for v in offsets[1:]:
+            if v - groups[-1][-1] <= 0.1 * largest:
+                groups[-1].append(v)
+            else:
+                groups.append([v])
+        clusters.append([float(np.mean(g)) for g in groups])
+    result = []
+    for quad in quads:
+        sides = {0: [], 1: []}
+        for a, b in zip(quad, np.roll(quad, -1, axis=0)):
+            d, o = rectified(line_of(a, b))
+            k = int(np.argmax([abs(d @ x) for x in directions]))
+            sides[k].append(float(np.sign(d @ directions[k]) * o))
+        ratios = []
+        for k in (0, 1):
+            gaps = list(np.diff(clusters[k]))
+            if len(sides[k]) != 2 or not gaps:
+                ratios = None
+                break
+            unit = min(gaps, key=lambda g: (-sum(abs(h - g) <= 0.12 * g for h in gaps), g))
+            ratios.append(abs(sides[k][0] - sides[k][1]) / unit if unit > 0 else float("inf"))
+        result.append(ratios)
+    return result
+
+
 def rank_candidates(candidates, c, image_area):
     """抽出済み（重複除去・件数上限適用済み）の候補の選択だけを変える。"""
     if c.candidate_ranking not in ("score", "large-clear", "near-clear"):
@@ -565,7 +623,18 @@ def detect(image, c):
     families, vps = vp_families(records, gray.shape, c)
     classified = time.perf_counter()
     candidates = enumerate_quads(gray, records, families, c)
+    multi_cell = None
+    if c.multi_cell_check:
+        for r, ratio in zip(candidates, cell_ratios(records, families, vps, [r["quad"] for r in candidates])):
+            r["cell_ratio"] = ratio
+        kept = [r for r in candidates if r["cell_ratio"] is None or max(r["cell_ratio"]) < c.max_cell_ratio]
+        # 全候補が除かれる場合は除外しない（HANDOVER 9.15 の分析と同じ扱い）。
+        multi_cell = dict(max_cell_ratio=c.max_cell_ratio, before=len(candidates), excluded=len(candidates) - len(kept),
+                          fallback_all_excluded=not kept and bool(candidates))
+        candidates = kept or candidates
     candidates, candidate_ranking = rank_candidates(candidates, c, gray.size)
+    if multi_cell is not None:
+        candidate_ranking["multi_cell_check"] = multi_cell
     # 実際のresize寸法に合わせてx,yを別々に復元する。
     xy_scale = np.array([work.shape[1] / image.shape[1], work.shape[0] / image.shape[0]])
     for r in candidates:
@@ -626,7 +695,8 @@ def save_results(image, result, output, c):
                          quad_original_xy=points.tolist(), points_argument=text,
                          side_support=r["side_support"],
                          estimated_band_offset_px=r["side_width"],
-                         outer_texture_ratio=r.get("outer_texture")))
+                         outer_texture_ratio=r.get("outer_texture"),
+                         cell_ratio=r.get("cell_ratio")))
     save_image(output / "04_detected_tiles.jpg", overlay)
     report = dict(config=asdict(c), source_shape_hw=list(image.shape[:2]),
                   work_shape_hw=list(result["work"].shape[:2]),
@@ -648,6 +718,9 @@ def save_results(image, result, output, c):
             if c.wall_check else "なし（従来方式）")
     lines = ["目地交点の自動検出（実験実装）", f"検出用前処理：{correction}",
              f"壁・幅木の判定：{wall}",
+             "2枚分以上の候補の除外：" + (f"あり（縦か横が{c.max_cell_ratio:g}マス以上の候補を除外、"
+                                       f"{result['candidate_ranking'].get('multi_cell_check', {}).get('excluded', 0)}件除外）"
+                                       if c.multi_cell_check else "なし（従来方式）"),
              f"線分候補の選択：{selection['mode']}（評価上限500本）",
              f"評価線分：Hough {sources['hough']['evaluated']}本 / LSD {sources['lsd']['evaluated']}本",
              f"目地条件を通過：{selection['passed_band_filter']}本 / 統合後：{len(result['records'])}本",
@@ -882,6 +955,10 @@ def main():
                         help="辺の外側が床（細かな模様がある面）かを調べ、壁・幅木に接する候補を除く（既定はオフ）")
     parser.add_argument("--wall-texture", type=float, default=0.45,
                         help="辺の外側の模様量（画像全体の中央値に対する比）の下限。0～1（暫定値0.45）")
+    parser.add_argument("--multi-cell-check", action="store_true",
+                        help="候補の縦・横が格子の何マス分かを推定し、明らかな2枚分以上の候補を除く（既定はオフ）")
+    parser.add_argument("--max-cell-ratio", type=float, default=1.8,
+                        help="--multi-cell-check で除くマス数の下限。1より大きい値（暫定値1.8）")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -904,6 +981,8 @@ def main():
         raise ValueError("CLAHE設定が不正です。clip-limitは正の有限値、gridは1～64です。")
     if not math.isfinite(c.wall_texture) or not 0 < c.wall_texture < 1:
         raise ValueError("wall-textureは0～1の値です。")
+    if not math.isfinite(c.max_cell_ratio) or c.max_cell_ratio <= 1:
+        raise ValueError("max-cell-ratioは1より大きい値です。")
     image_path = path_of(args.satsuei)
     image = read_image(image_path)
     output = path_of(args.output) if args.output else BASE / "kekka" / ("auto_grout_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
