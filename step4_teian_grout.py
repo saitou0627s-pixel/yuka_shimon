@@ -544,7 +544,16 @@ def public_row(query_index, registered, report, turns, selected, query_selected)
             "query_used_surface": query_selected["selected_surface"],
             "candidate_matches": report["candidate_matches"], "inliers": report["inliers"],
             "inlier_percent": report["inlier_fraction"] * 100,
-            "ransac_trials": report["ransac_trials"], "homography_sane": int(report["homography_sane"])}
+            "ransac_trials": report["ransac_trials"], "homography_sane": int(report["homography_sane"]),
+            # 記録のみ（判定・順位には使わない）：RANSACの一致点から求めた登録→撮影の3×3ホモグラフィ（行順9値）
+            "homography": homography_text(report.get("homography"))}
+
+
+def homography_text(matrix) -> str:
+    if matrix is None:
+        return ""
+    values = np.asarray(matrix, dtype=np.float64).reshape(-1)
+    return ";".join(f"{v:.9g}" for v in values) if values.size == 9 and np.isfinite(values).all() else ""
 
 
 def run_condition(db_pools, query_pools, keep: float, c: Config, output: Path, args):
