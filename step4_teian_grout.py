@@ -114,6 +114,7 @@ class Config:
     seed: int = 0
     max_tiles: int = 12
     keep_method: str = "response"
+    ransac_mode: str = "first"
 
     @property
     def canvas_size(self) -> int:
@@ -148,6 +149,8 @@ def check_config(c: Config) -> None:
         raise ValueError("座標半径、Hamming距離、判定基準の設定を確認してください。")
     if c.keep_method not in ("response", "random"):
         raise ValueError("使用点の選び方はresponseまたはrandomです。")
+    if c.ransac_mode not in ("first", "best"):
+        raise ValueError("ransac-modeはfirstまたはbestです。")
 
 
 def matching_config(c: Config) -> TileConfig:
@@ -155,7 +158,7 @@ def matching_config(c: Config) -> TileConfig:
                       fast_threshold=c.fast_threshold, margin_ratio=0,
                       spatial_radius=c.spatial_radius, hamming=c.hamming,
                       threshold=c.threshold, trials=c.trials, seed=c.seed,
-                      max_tiles=c.max_tiles)
+                      ransac_mode=c.ransac_mode, max_tiles=c.max_tiles)
 
 
 def grout_mask(c: Config) -> np.ndarray:
@@ -355,7 +358,8 @@ def load_database(path: Path, runtime: Config):
         raise ValueError("旧DBは使えません。元のgazou/dbから目地を残したDBを作成してください。")
     c = replace(Config(**metadata["config"]), spatial_radius=runtime.spatial_radius,
                 hamming=runtime.hamming, threshold=runtime.threshold, trials=runtime.trials,
-                seed=runtime.seed, max_tiles=runtime.max_tiles, keep_method=runtime.keep_method)
+                seed=runtime.seed, max_tiles=runtime.max_tiles, keep_method=runtime.keep_method,
+                ransac_mode=runtime.ransac_mode)
     pools = []
     for row in metadata["tiles"]:
         with np.load(path / row["feature_file"], allow_pickle=False) as data:
@@ -765,6 +769,7 @@ def run_sweep(args, runtime: Config) -> list[dict]:
              f"照合対象：登録済み{len(db_sources)}階区分・{len(db_pools)}タイル（全件比較）",
              f"四隅指定：{detection['mode']}", f"目地領域：四辺から両側{c.grout_half_width}px",
              f"照合の計算：{describe_backend(getattr(args, 'match_backend', None))}",
+             f"RANSAC：{'最後まで回して対応数最大のモデル（best）' if c.ransac_mode == 'best' else '最低対応数を満たした最初のモデル（first）'} / 試行{c.trials}回 / seed {c.seed}",
              f"共有のDB読込：{db_load_seconds:.2f}秒 / 撮影補正・候補抽出・診断保存：{query_preprocess_seconds:.2f}秒",
              "使用率 / 推定位置（階・地点・タイル） / 選択点分母の一致割合 / 固定点分母の一致割合 / 撮影目地点数 / 照合秒"]
     for row in results:
@@ -936,6 +941,8 @@ def main() -> None:
     parser.add_argument("--threshold", type=float, default=.06)
     parser.add_argument("--trials", type=int, default=20000)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--ransac-mode", choices=("first", "best"), default="first",
+                        help="first：最低対応数を満たした最初のモデルで停止（従来）。best：trials回すべて試し対応数最大のモデルを採用")
     parser.add_argument("--max-tiles", type=int, default=12)
     parser.add_argument("--expected-db", type=int, help="採点専用の正解地点。推定には使用しない")
     parser.add_argument("--expected-floor", type=int, help="採点専用の正解階。省略しても全階の推定は可能。候補の絞り込みには使わない")
@@ -947,7 +954,8 @@ def main() -> None:
     c = Config(tile_size=args.tile_size, context=args.context, grout_half_width=args.grout_half_width,
                features_per_tile=args.features_per_tile, fast_threshold=args.fast_threshold,
                spatial_radius=args.spatial_radius, hamming=args.hamming, threshold=args.threshold,
-               trials=args.trials, seed=args.seed, max_tiles=args.max_tiles, keep_method=args.keep_method)
+               trials=args.trials, seed=args.seed, max_tiles=args.max_tiles, keep_method=args.keep_method,
+               ransac_mode=args.ransac_mode)
     check_config(c)
     if args.self_test:
         self_test()

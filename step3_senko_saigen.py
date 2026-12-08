@@ -98,6 +98,9 @@ class Config:
     geometry_tolerance_px: float = 5.0
     min_consensus: int = 20
     random_seed: int = 0
+    # first：論文どおり最初に最低対応数を満たしたモデルで停止（従来の既定）。
+    # best：ransac_trials回すべて試し、対応数が最大のモデルを採用（比較実験用、2026年12月8日追加）。
+    ransac_mode: str = "first"
     # 論文3.5：近傍探索の半径は未記載。5画素で補完。
     validation_radius_px: float = 5.0
     # 論文3.5、4.1：Hamming <= 100の割合が6%を超えると成功。
@@ -387,8 +390,11 @@ def paper_ransac(src: np.ndarray, dst: np.ndarray, c: Config):
     details = {"trials": 0, "full_checks": 0, "best_consensus": 0}
     if count < c.min_consensus:
         return None, empty_mask, details
+    if c.ransac_mode not in ("first", "best"):
+        raise ValueError("ransac_modeはfirstまたはbestです。")
     rng = np.random.default_rng(c.random_seed)
     tol_sq = c.geometry_tolerance_px ** 2
+    best_score, best_matrix = -1, None
     # まとめて候補を作るが、検査順・停止条件は1回ずつと同じ。
     for start in range(0, c.ransac_trials, 2048):
         batch_size = min(2048, c.ransac_trials - start)
@@ -418,6 +424,25 @@ def paper_ransac(src: np.ndarray, dst: np.ndarray, c: Config):
         passes = (denominator > 1e-12) & ((v * v).sum(axis=1) > 1e-12)
         passes &= (np.abs(tri_src) > 1e-9) & (np.abs(tri_dst) > 1e-9)
         passes &= ((predicted - q2) ** 2).sum(axis=1) <= tol_sq
+        if c.ransac_mode == "best":
+            # 第3対応の検査に通った全モデルの対応数をまとめて数え、最大を残す。
+            # 同数なら先に見つかったモデル（試行順で最初）を採用する。
+            indices = np.flatnonzero(passes)
+            for chunk in range(0, len(indices), 256):
+                ids = indices[chunk:chunk + 256]
+                ca, cb = a[ids][:, None], b[ids][:, None]
+                x = ca * src[:, 0] - cb * src[:, 1] + tx[ids][:, None]
+                y = cb * src[:, 0] + ca * src[:, 1] + ty[ids][:, None]
+                consensus = ((x - dst[:, 0]) ** 2 + (y - dst[:, 1]) ** 2 <= tol_sq).sum(axis=1)
+                details["full_checks"] += len(ids)
+                top = int(np.argmax(consensus))
+                if int(consensus[top]) > best_score:
+                    best_score = int(consensus[top])
+                    index = ids[top]
+                    best_matrix = np.array([[a[index], -b[index], tx[index]],
+                                            [b[index], a[index], ty[index]]], dtype=np.float64)
+            details["trials"] = start + batch_size
+            continue
         for index in np.flatnonzero(passes):
             matrix = np.array([[a[index], -b[index], tx[index]],
                                [b[index], a[index], ty[index]]], dtype=np.float64)
@@ -430,6 +455,13 @@ def paper_ransac(src: np.ndarray, dst: np.ndarray, c: Config):
                 details["trials"] = start + int(index) + 1
                 return matrix, mask, details
         details["trials"] = start + batch_size
+    if best_matrix is not None:
+        # 採用モデルの対応は first と同じ式で数え直す（判定の式をそろえるため）。
+        transformed = src @ best_matrix[:, :2].T + best_matrix[:, 2]
+        mask = ((transformed - dst) ** 2).sum(axis=1) <= tol_sq
+        details["best_consensus"] = int(mask.sum())
+        if details["best_consensus"] >= c.min_consensus:
+            return best_matrix, mask, details
     return None, empty_mask, details
 
 

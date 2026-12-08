@@ -66,6 +66,7 @@ class Config:
     threshold: float = 0.06
     trials: int = 20000
     seed: int = 0
+    ransac_mode: str = "first"
     detection_max_side: int = 1400
     max_tiles: int = 12
     # 透視補正済み画像で、後段の変換が大きく崩れるモデルを除く補完設定。
@@ -86,12 +87,14 @@ def check_config(c: Config) -> None:
         raise ValueError("spatial-radiusは正の数、hammingは0～256にしてください。")
     if not 0 <= c.threshold <= 1 or c.trials < 1 or c.max_tiles < 1:
         raise ValueError("thresholdは0～1、trialsとmax-tilesは1以上が必要です。")
+    if c.ransac_mode not in ("first", "best"):
+        raise ValueError("ransac-modeはfirstまたはbestです。")
 
 
 def base_config(c: Config) -> BaseConfig:
     return replace(BaseConfig(), image_scale=1.0, nfeatures=c.features_per_tile,
                    fast_threshold=c.fast_threshold, ransac_trials=c.trials,
-                   random_seed=c.seed, validation_hamming=c.hamming,
+                   random_seed=c.seed, ransac_mode=c.ransac_mode, validation_hamming=c.hamming,
                    validation_threshold=c.threshold)
 
 
@@ -223,7 +226,7 @@ def load_database(path: Path, runtime: Config) -> tuple[list[dict], Config]:
     stored = Config(**metadata["config"])
     c = replace(stored, spatial_radius=runtime.spatial_radius, hamming=runtime.hamming,
                 threshold=runtime.threshold, trials=runtime.trials, seed=runtime.seed,
-                max_tiles=runtime.max_tiles)
+                ransac_mode=runtime.ransac_mode, max_tiles=runtime.max_tiles)
     check_config(c)
     rows = []
     for row in metadata["tiles"]:

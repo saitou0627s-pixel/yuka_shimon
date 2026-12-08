@@ -850,7 +850,7 @@ def run_sweep(args, row, image_path, shape, output):
         command += ["--expected-db", str(args.expected_db)]
     if args.expected_tile is not None:
         command += ["--expected-tile", str(args.expected_tile)]
-    command += ["--device", args.device]
+    command += ["--device", args.device, "--ransac-mode", args.ransac_mode]
     (output / "sweep_command.json").write_text(json.dumps(command, ensure_ascii=False, indent=2), encoding="utf-8")
     print("自動検出した第1候補を、既存の目地使用率比較へ渡します。", flush=True)
     completed = subprocess.run(command, cwd=str(BASE), check=False)
@@ -928,6 +928,8 @@ def main():
     parser.add_argument("--expected-floor", type=int, help="評価表示専用（複数階DBの採点に必要）。検出・候補選択には使わない")
     parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu",
                         help="--run-sweepの照合をGPUで計算する（step4_teian_grout.pyへ渡す。結果はCPUと同じ）")
+    parser.add_argument("--ransac-mode", choices=("first", "best"), default="first",
+                        help="--run-sweepのRANSAC（step4_teian_grout.pyへ渡す）。best：最後まで回して対応数最大のモデル")
     parser.add_argument("--expected-db", type=int, help="評価表示専用。検出・候補選択には使わない")
     parser.add_argument("--expected-tile", type=int, help="評価表示専用")
     parser.add_argument("--max-side", type=int, default=1280)
