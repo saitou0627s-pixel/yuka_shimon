@@ -147,6 +147,99 @@ class MatchBackend:
         result["success"] = result["fraction"] > c.validation_threshold
         return result
 
+    # ---------- 3. RANSAC（--ransac-mode best のときだけGPU） ----------
+    def paper_ransac(self, src: np.ndarray, dst: np.ndarray, c):
+        """step3_senko_saigen.paper_ransac と同じ結果を返す。
+
+        first：CPU版をそのまま呼ぶ（最初に条件を満たしたモデルで止まるので軽い）。
+        best ：3対応の選び方（乱数）と第3対応の検査はCPU版と同じコードでCPUで行い、重い「検査に通った全モデルの
+               対応数の数え上げ」だけをGPUでまとめて行う。式と計算順はCPU版と同じ（掛け算・足し算を1つずつ）。
+               最後に、最大に近いモデルだけCPU版の式で数え直して確定する（数値の丸めで結果が変わらないように）。
+        """
+        from step3_senko_saigen import paper_ransac as cpu_ransac
+        if c.ransac_mode != "best":
+            return cpu_ransac(src, dst, c)
+        count = len(src)
+        empty_mask = np.zeros(count, dtype=bool)
+        details = {"trials": 0, "full_checks": 0, "best_consensus": 0}
+        if count < c.min_consensus:
+            return None, empty_mask, details
+        xp = self.xp
+        rng = np.random.default_rng(c.random_seed)
+        tol_sq = c.geometry_tolerance_px ** 2
+        params = []  # 検査に通ったモデルの (試行番号, a, b, tx, ty)
+        for start in range(0, c.ransac_trials, 2048):
+            # ---- ここから step3_senko_saigen.paper_ransac と同じ（乱数の使い方・式を変えない） ----
+            batch_size = min(2048, c.ransac_trials - start)
+            triples = rng.integers(0, count, size=(batch_size, 3))
+            repeated = ((triples[:, 0] == triples[:, 1])
+                        | (triples[:, 0] == triples[:, 2])
+                        | (triples[:, 1] == triples[:, 2]))
+            while repeated.any():
+                triples[repeated] = rng.integers(0, count, size=(int(repeated.sum()), 3))
+                repeated = ((triples[:, 0] == triples[:, 1])
+                            | (triples[:, 0] == triples[:, 2])
+                            | (triples[:, 1] == triples[:, 2]))
+            p0, p1, p2 = (src[triples[:, i]] for i in range(3))
+            q0, q1, q2 = (dst[triples[:, i]] for i in range(3))
+            u, v = p1 - p0, q1 - q0
+            denominator = (u * u).sum(axis=1)
+            safe_denominator = np.maximum(denominator, 1e-12)
+            a = (u * v).sum(axis=1) / safe_denominator
+            b = (u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]) / safe_denominator
+            tx = q0[:, 0] - a * p0[:, 0] + b * p0[:, 1]
+            ty = q0[:, 1] - b * p0[:, 0] - a * p0[:, 1]
+            predicted = np.column_stack((a * p2[:, 0] - b * p2[:, 1] + tx,
+                                         b * p2[:, 0] + a * p2[:, 1] + ty))
+            tri_src = u[:, 0] * (p2 - p0)[:, 1] - u[:, 1] * (p2 - p0)[:, 0]
+            tri_dst = v[:, 0] * (q2 - q0)[:, 1] - v[:, 1] * (q2 - q0)[:, 0]
+            passes = (denominator > 1e-12) & ((v * v).sum(axis=1) > 1e-12)
+            passes &= (np.abs(tri_src) > 1e-9) & (np.abs(tri_dst) > 1e-9)
+            passes &= ((predicted - q2) ** 2).sum(axis=1) <= tol_sq
+            # ---- ここまで同じ ----
+            ids = np.flatnonzero(passes)
+            if len(ids):
+                params.append(np.column_stack((start + ids, a[ids], b[ids], tx[ids], ty[ids])))
+            details["trials"] = start + batch_size
+        if not params:
+            return None, empty_mask, details
+        params = np.concatenate(params)
+        details["full_checks"] = len(params)
+        sx, sy = xp.asarray(src[:, 0])[None, :], xp.asarray(src[:, 1])[None, :]
+        dx, dy = xp.asarray(dst[:, 0])[None, :], xp.asarray(dst[:, 1])[None, :]
+        counts = []
+        chunk = max(1, min(4096, 4_000_000 // max(count, 1)))
+        for lo in range(0, len(params), chunk):
+            block = xp.asarray(params[lo:lo + chunk])
+            ca, cb = block[:, 1:2], block[:, 2:3]
+            # CPU版（best）と同じ式・順番：x = ca*sx - cb*sy + tx、y = cb*sx + ca*sy + ty
+            x = ca * sx - cb * sy + block[:, 3:4]
+            y = cb * sx + ca * sy + block[:, 4:5]
+            ex, ey = x - dx, y - dy
+            counts.append(self._to_host(((ex * ex + ey * ey) <= tol_sq).sum(axis=1)))
+        counts = np.concatenate(counts).astype(np.int64)
+
+        # 最大から2以内のモデルだけ、CPU版（best）と同じ式（numpy、256件ずつ）で数え直し、
+        # 最大（同数なら試行順で最初）を採用する。
+        near_top = np.flatnonzero(counts >= counts.max() - 2)
+        exact_counts = []
+        for lo in range(0, len(near_top), 256):
+            rows = params[near_top[lo:lo + 256]]
+            ca, cb = rows[:, 1][:, None], rows[:, 2][:, None]
+            x = ca * src[:, 0] - cb * src[:, 1] + rows[:, 3][:, None]
+            y = cb * src[:, 0] + ca * src[:, 1] + rows[:, 4][:, None]
+            exact_counts.append(((x - dst[:, 0]) ** 2 + (y - dst[:, 1]) ** 2 <= tol_sq).sum(axis=1))
+        exact_counts = np.concatenate(exact_counts)
+        best = near_top[int(np.argmax(exact_counts))]
+        row = params[best]
+        best_matrix = np.array([[row[1], -row[2], row[3]], [row[2], row[1], row[4]]], dtype=np.float64)
+        transformed = src @ best_matrix[:, :2].T + best_matrix[:, 2]
+        mask = ((transformed - dst) ** 2).sum(axis=1) <= tol_sq
+        details["best_consensus"] = int(mask.sum())
+        if details["best_consensus"] >= c.min_consensus:
+            return best_matrix, mask, details
+        return None, empty_mask, details
+
 
 def make_backend(device: str):
     """device：'cpu' なら None（従来のCPU版）、'gpu' ならCuPy、'numpy' なら検査用。"""
@@ -216,17 +309,20 @@ def self_test(device: str) -> None:
              ("空", empty, empty), ("片方が空", registered, empty)]
     pairs += [(f"同じタイル・{n}回転", registered, rotate_features(same, n, c.tile_size)) for n in range(4)]
     failures = 0
-    for name, reg, qry in pairs:
-        start = time.perf_counter()
-        expected = compare_tiles(reg, qry, c)
-        cpu_ms = (time.perf_counter() - start) * 1000
-        start = time.perf_counter()
-        actual = compare_tiles(reg, qry, c, backend=backend)
-        dev_ms = (time.perf_counter() - start) * 1000
-        ok = _same_report(expected, actual)
-        failures += not ok
-        print(f"{'一致' if ok else '不一致'}：{name}（対応{expected['candidate_matches']}・"
-              f"一致割合{expected['score'] * 100:.1f}%）CPU {cpu_ms:.1f}ms / {backend.name} {dev_ms:.1f}ms")
+    from dataclasses import replace
+    for mode in ("first", "best"):
+        cm = replace(c, ransac_mode=mode)
+        for name, reg, qry in pairs:
+            start = time.perf_counter()
+            expected = compare_tiles(reg, qry, cm)
+            cpu_ms = (time.perf_counter() - start) * 1000
+            start = time.perf_counter()
+            actual = compare_tiles(reg, qry, cm, backend=backend)
+            dev_ms = (time.perf_counter() - start) * 1000
+            ok = _same_report(expected, actual)
+            failures += not ok
+            print(f"{'一致' if ok else '不一致'}：[{mode}] {name}（対応{expected['candidate_matches']}・"
+                  f"一致割合{expected['score'] * 100:.1f}%）CPU {cpu_ms:.1f}ms / {backend.name} {dev_ms:.1f}ms")
     if failures:
         raise SystemExit(f"自己テスト失敗：{failures}組でCPU版と結果が違います。")
     print(f"自己テスト成功：{backend.name} の照合結果はCPU版と完全に一致しました。"

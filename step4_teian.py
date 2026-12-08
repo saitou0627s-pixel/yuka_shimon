@@ -420,7 +420,9 @@ def compare_tiles(registered: dict, query: dict, c: Config, backend=None) -> dic
     matches = (backend.spatial_matches if backend else spatial_matches)(registered, query, c)
     src = np.asarray([registered["points"][m.queryIdx] for m in matches], np.float64).reshape(-1, 2)
     dst = np.asarray([query["points"][m.trainIdx] for m in matches], np.float64).reshape(-1, 2)
-    _, mask, info = paper_ransac(src, dst, base_config(c))
+    # backend があればRANSACもbackend経由（--ransac-mode best の対応数の数え上げだけGPU。結果はCPU版と同じ）。
+    _, mask, info = (backend.paper_ransac if backend is not None and hasattr(backend, "paper_ransac")
+                     else paper_ransac)(src, dst, base_config(c))
     homography = homography_from_consensus(src[mask], dst[mask])
     sane = homography is not None
     if sane:
