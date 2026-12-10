@@ -570,12 +570,16 @@ def run_condition(db_pools, query_pools, keep: float, c: Config, output: Path, a
     selection_seconds = time.perf_counter() - clock
     clock = time.perf_counter()
     rows, by_location = [], {}
+    backend = getattr(args, "match_backend", None)
     for qi, query_rotations in enumerate(rotations, 1):
+        # GPU版は全タイル×4回転をまとめて照合する（compare_tiles を1組ずつ呼んだのと同じ結果。gpu_match.compare_all）。
+        batched = (backend.compare_all(selected_db, query_rotations, matching_config(c))
+                   if backend is not None and hasattr(backend, "compare_all") else None)
         for di, registered in enumerate(selected_db):
             selected = None
             for turns, query in enumerate(query_rotations):
-                report = compare_tiles(registered, query, matching_config(c),
-                                       backend=getattr(args, "match_backend", None))
+                report = (batched[di][turns] if batched is not None else
+                          compare_tiles(registered, query, matching_config(c), backend=backend))
                 rank = (report["score"], report["inliers"])
                 if selected is None or rank > selected["rank"]:
                     selected = {"rank": rank, "report": report, "query": query, "turns": turns}

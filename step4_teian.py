@@ -415,6 +415,18 @@ def spatial_matches(registered: dict, query: dict, c: Config):
     return matches
 
 
+def homography_is_sane(homography, c: Config) -> bool:
+    """補正済みタイルの四隅が大きく崩れるHomographyを除く（compare_tiles と gpu_match.compare_all で共通）。"""
+    if homography is None:
+        return False
+    s = c.tile_size - 1
+    corners = np.float32([[0, 0], [s, 0], [s, s], [0, s]])
+    projected = cv2.perspectiveTransform(corners[None], homography)[0]
+    return bool(np.isfinite(projected).all()
+                and np.linalg.norm(projected - corners, axis=1).max()
+                <= c.max_residual_corner_shift_ratio * c.tile_size)
+
+
 def compare_tiles(registered: dict, query: dict, c: Config, backend=None) -> dict:
     """backend：None ならCPU版。gpu_match.MatchBackend ならGPUで対応探索・一致割合を計算（結果は同じ）。"""
     matches = (backend.spatial_matches if backend else spatial_matches)(registered, query, c)
@@ -424,15 +436,8 @@ def compare_tiles(registered: dict, query: dict, c: Config, backend=None) -> dic
     _, mask, info = (backend.paper_ransac if backend is not None and hasattr(backend, "paper_ransac")
                      else paper_ransac)(src, dst, base_config(c))
     homography = homography_from_consensus(src[mask], dst[mask])
-    sane = homography is not None
-    if sane:
-        s = c.tile_size - 1
-        corners = np.float32([[0, 0], [s, 0], [s, s], [0, s]])
-        projected = cv2.perspectiveTransform(corners[None], homography)[0]
-        sane = bool(np.isfinite(projected).all()
-                    and np.linalg.norm(projected - corners, axis=1).max()
-                    <= c.max_residual_corner_shift_ratio * c.tile_size)
-    validation = (backend.validate_alignment if backend else validate_alignment)(registered["points"], registered["descriptors"],
+    sane = homography_is_sane(homography, c)
+    validation =(backend.validate_alignment if backend else validate_alignment)(registered["points"], registered["descriptors"],
         query["points"], query["descriptors"], homography if sane else None,
         (c.tile_size, c.tile_size), base_config(c))
     return {"score": validation["fraction"], "success": bool(validation["success"]),
