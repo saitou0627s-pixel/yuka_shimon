@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+from collections.abc import Sequence
 import sys
 import time
 
@@ -315,28 +316,177 @@ class MatchBackend:
         rank = xp.arange(len(points)) - starts[sorted_id]
         table = xp.full((width * height, k), -1, xp.int64)
         table[sorted_id, rank] = order
-        return cells, (table, width, height, origin)
+        return cells, dict(table=table, counts=counts, width=width, height=height, origin=origin, k=k)
 
-    def _neighbours(self, cell, table_info):
-        """升目 cell（行×2）の周り3×3の撮影点番号（行×9K）。並びは (dy,dx)=(-1,-1),(-1,0),…,(1,1)。"""
+    _OFFSETS = [(dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]   # CPU版の並び：(dy,dx)=(-1,-1),(-1,0),…
+
+    def _neighbour_cells(self, cell, info):
+        """升目 cell（行×2）の周り3×3の升目番号（行×9）。表の外は -1。"""
         xp = self.xp
-        table, width, height, origin = table_info
-        shifted = cell - origin
-        parts = []
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                x, y = shifted[:, 0] + dx, shifted[:, 1] + dy
-                inside = (x >= 0) & (x < width) & (y >= 0) & (y < height)
-                index = xp.where(inside, y * width + x, 0)
-                part = table[index]
-                parts.append(xp.where(inside[:, None], part, -1))
-        return xp.concatenate(parts, axis=1)
+        off = getattr(self, "_off_dev", None)
+        if off is None:
+            off = self._off_dev = xp.asarray(np.array(self._OFFSETS, np.int64))
+        shifted = (cell - info["origin"])[:, None, :] + off[None, :, :]          # (行, 9, 2)
+        x, y = shifted[:, :, 0], shifted[:, :, 1]
+        inside = (x >= 0) & (x < info["width"]) & (y >= 0) & (y < info["height"])
+        return xp.where(inside, y * info["width"] + x, -1)
+
+    def _candidate_groups(self, cell, info, small=16):
+        """周り3×3の撮影点番号を、行ごとに必要な幅だけ取り出す（点が集中した升目に接する行だけ幅を広げる）。
+
+        戻り値：[(行番号の配列, 候補 (行, 9K))…]。候補が無い所は -1。並びは升目順・升目内は点番号順。
+        """
+        xp = self.xp
+        ids = self._neighbour_cells(cell, info)                                  # (行, 9)
+        safe_ids = xp.where(ids >= 0, ids, 0)
+        k_full = info["k"]
+        if k_full <= small:
+            groups = [(xp.arange(len(cell)), k_full)]
+        else:
+            need = xp.where(ids >= 0, info["counts"][safe_ids], 0).max(axis=1)
+            narrow = need <= small
+            groups = [(xp.flatnonzero(narrow), small), (xp.flatnonzero(~narrow), k_full)]
+        result = []
+        for rows, k in groups:
+            if not len(rows):
+                continue
+            part = info["table"][safe_ids[rows], :k]                             # (行, 9, k)
+            part = xp.where((ids[rows] >= 0)[:, :, None], part, -1)
+            result.append((rows, part.reshape(len(rows), -1)))
+        return result
+
+    def _triples(self, seed, count, trials):
+        """CPU版 paper_ransac と同じ乱数の引き方で選んだ3対応（試行×3）。
+
+        並びは seed・対応点の数・試行回数だけで決まる（点の座標には依らない）ので、一度引いたものを覚えて使い回す。
+        """
+        key = (seed, count, trials)
+        cache = getattr(self, "_triple_cache", None)
+        if cache is None:
+            cache = self._triple_cache = OrderedDict()
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+            return hit
+        rng = np.random.default_rng(seed)
+        drawn = []
+        for start in range(0, trials, 2048):
+            batch_size = min(2048, trials - start)
+            t3 = rng.integers(0, count, size=(batch_size, 3))
+            repeated = (t3[:, 0] == t3[:, 1]) | (t3[:, 0] == t3[:, 2]) | (t3[:, 1] == t3[:, 2])
+            while repeated.any():
+                t3[repeated] = rng.integers(0, count, size=(int(repeated.sum()), 3))
+                repeated = (t3[:, 0] == t3[:, 1]) | (t3[:, 0] == t3[:, 2]) | (t3[:, 1] == t3[:, 2])
+            drawn.append(t3)
+        value = np.concatenate(drawn).astype(np.int32 if count < 2 ** 31 else np.int64)
+        cache[key] = value
+        while len(cache) > 3000:            # 約240KB×3000 まで
+            cache.popitem(last=False)
+        return value
+
+    def _ransac_group(self, group, bc, mode):
+        """RANSAC を数十組まとめて計算する。乱数（3対応の選び方）は組ごとに CPU版と同じ順番で引く。
+
+        各試行の計算（相似変換・第3対応の検査）と、検査に通ったモデルの対応数の数え上げを GPU でまとめて行う。
+        式は step3_senko_saigen.paper_ransac と同じ（掛け算・足し算を1つずつ。二乗は x*x）。
+        戻り値：組ごとの (matrix, mask, details)。
+        """
+        xp = self.xp
+        from step3_senko_saigen import paper_ransac as cpu_ransac
+        tol_sq = bc.geometry_tolerance_px ** 2
+        trials = bc.ransac_trials
+        n = len(group)
+        longest = max(len(p["src"]) for p in group)
+        pad = np.full((4, n, longest), np.nan)
+        triples = np.empty((n, trials, 3), np.int32)
+        for j, p in enumerate(group):
+            s, d = p["src"], p["dst"]
+            pad[0, j, :len(s)], pad[1, j, :len(s)] = s[:, 0], s[:, 1]
+            pad[2, j, :len(d)], pad[3, j, :len(d)] = d[:, 0], d[:, 1]
+            triples[j] = self._triples(bc.random_seed, len(s), trials)
+        sx, sy, dx, dy = xp.asarray(pad)
+        tri = xp.asarray(triples)
+        row = xp.arange(n)[:, None]
+        p0x, p0y, p1x, p1y, p2x, p2y = (sx[row, tri[:, :, 0]], sy[row, tri[:, :, 0]], sx[row, tri[:, :, 1]],
+                                         sy[row, tri[:, :, 1]], sx[row, tri[:, :, 2]], sy[row, tri[:, :, 2]])
+        q0x, q0y, q1x, q1y, q2x, q2y = (dx[row, tri[:, :, 0]], dy[row, tri[:, :, 0]], dx[row, tri[:, :, 1]],
+                                         dy[row, tri[:, :, 1]], dx[row, tri[:, :, 2]], dy[row, tri[:, :, 2]])
+        ux, uy, vx, vy = p1x - p0x, p1y - p0y, q1x - q0x, q1y - q0y
+        denominator = ux * ux + uy * uy
+        safe_denominator = xp.maximum(denominator, 1e-12)
+        a = (ux * vx + uy * vy) / safe_denominator
+        b = (ux * vy - uy * vx) / safe_denominator
+        tx = q0x - a * p0x + b * p0y
+        ty = q0y - b * p0x - a * p0y
+        ex = a * p2x - b * p2y + tx - q2x
+        ey = b * p2x + a * p2y + ty - q2y
+        tri_src = ux * (p2y - p0y) - uy * (p2x - p0x)
+        tri_dst = vx * (q2y - q0y) - vy * (q2x - q0x)
+        passes = (denominator > 1e-12) & (vx * vx + vy * vy > 1e-12)
+        passes &= (xp.abs(tri_src) > 1e-9) & (xp.abs(tri_dst) > 1e-9)
+        passes &= ex * ex + ey * ey <= tol_sq
+        owner, trial = xp.nonzero(passes)
+        ca, cb, ctx, cty = a[owner, trial], b[owner, trial], tx[owner, trial], ty[owner, trial]
+        del p0x, p0y, p1x, p1y, p2x, p2y, q0x, q0y, q1x, q1y, q2x, q2y, ux, uy, vx, vy, ex, ey
+        counts = xp.empty(len(owner), xp.int64)
+        chunk = max(1, 8_000_000 // max(longest, 1))
+        for lo in range(0, len(owner), chunk):
+            w = owner[lo:lo + chunk]
+            A, B = ca[lo:lo + chunk, None], cb[lo:lo + chunk, None]
+            x = A * sx[w] - B * sy[w] + ctx[lo:lo + chunk, None]
+            y = B * sx[w] + A * sy[w] + cty[lo:lo + chunk, None]
+            fx, fy = x - dx[w], y - dy[w]
+            counts[lo:lo + chunk] = (fx * fx + fy * fy <= tol_sq).sum(axis=1)
+        owner, trial, counts = self._to_host(owner), self._to_host(trial), self._to_host(counts)
+        ca, cb, ctx, cty = self._to_host(ca), self._to_host(cb), self._to_host(ctx), self._to_host(cty)
+        bounds = np.searchsorted(owner, np.arange(n + 1))
+        out = []
+        for j, p in enumerate(group):
+            src, dst = p["src"], p["dst"]
+            lo, hi = bounds[j], bounds[j + 1]
+            sel = slice(lo, hi)
+            details = {"trials": trials, "full_checks": int(hi - lo), "best_consensus": 0}
+            empty = np.zeros(len(src), bool)
+            if hi == lo:
+                out.append((None, empty, details))
+                continue
+            params = np.column_stack((trial[sel], ca[sel], cb[sel], ctx[sel], cty[sel]))
+            if counts[sel].max() < bc.min_consensus - 2:
+                # どのモデルも最低対応数に届かない（数値の丸めで変わりうる差2を見込んでも届かない）ので採用なし。
+                # CPU版も first・best とも「採用なし」になる（details の best_consensus だけは概算）。
+                details["best_consensus"] = int(counts[sel].max())
+                out.append((None, empty, details))
+                continue
+            if mode == "best":
+                out.append(self._best_finish(src, dst, bc, params, counts[sel], details))
+                continue
+            # first：試行順に、GPUの対応数が最低数から2以内以上のモデルだけ CPU版の式で数え直し、最初に満たしたものを採用。
+            found = None
+            for k in np.flatnonzero(counts[sel] >= bc.min_consensus - 2):
+                r = params[k]
+                matrix = np.array([[r[1], -r[2], r[3]], [r[2], r[1], r[4]]], dtype=np.float64)
+                transformed = src @ matrix[:, :2].T + matrix[:, 2]
+                mask = ((transformed - dst) ** 2).sum(axis=1) <= tol_sq
+                if int(mask.sum()) >= bc.min_consensus:
+                    found = (k, matrix, mask)
+                    break
+            if found is None:
+                details["best_consensus"] = int(counts[sel].max())
+                out.append((None, empty, details))
+            else:
+                k, matrix, mask = found
+                details["trials"] = int(params[k, 0]) + 1
+                details["full_checks"] = int(k) + 1
+                details["best_consensus"] = int(max(counts[sel][:k + 1].max(), mask.sum()))
+                out.append((matrix, mask, details))
+        return out
 
     def compare_all(self, registered_list, query_rotations, c):
         """compare_tiles(registered, query, c, backend=self) を全組で呼んだのと同じ結果を返す。
 
-        戻り値：reports[登録タイル番号][回転] = compare_tiles と同じ形の dict。
-        GPUへの呼び出しを組ごとではなく、まとめて行う（対応点の探索・best の対応数・一致割合）。
+        戻り値：reports[登録タイル番号][回転] = compare_tiles と同じ形の dict（matches は必要な時に作る）。
+        対応点の探索・1対1にする処理・RANSAC・一致割合を、組ごとではなくまとめてGPUで行う。
+        ホモグラフィの推定（cv2.findHomography）と射影は CPU版と同じ式で組ごとに CPU で行う。
         """
         import step4_teian as T
         xp = self.xp
@@ -350,83 +500,83 @@ class MatchBackend:
             return [[T.compare_tiles(r, q, c, backend=self) for q in query_rotations] for r in registered_list]
         db = self._stacked_db(registered_list)
         total, nq, turns = len(db["points"]), len(qdesc), len(query_rotations)
+        ntiles = len(registered_list)
         dtype = np.result_type(next(iter(dtypes)), next(iter(qdtypes)))
         qdesc_dev = xp.asarray(np.ascontiguousarray(qdesc, np.uint8))
-        qpoints = [xp.asarray(np.asarray(q["points"]), dtype=dtype) for q in query_rotations]
+        qhost = [np.asarray(q["points"]) for q in query_rotations]
+        qpoints = [xp.asarray(q, dtype=dtype) for q in qhost]
         radius = c.spatial_radius
         span = 9 * nq
         big = np.iinfo(np.int64).max
+        tile_of_row = xp.asarray(np.repeat(np.arange(ntiles), db["counts"]))
+        offsets_dev = xp.asarray(db["offsets"])
+        tables = [self._cell_table(qp, radius) for qp in qpoints]
         # ---- 1. 対応点の探索（MatchBackend.spatial_matches と同じ式・同じ順位） ----
-        # 半径以内の撮影点は必ず「登録点の升目（一辺=半径）の周り3×3」に入るので、その升目の点だけを調べる
-        # （全組を調べても、半径外の点は候補にならないので結果は同じ）。Hamming距離は記述子のXORのビット数。
+        # 半径以内の撮影点は必ず「登録点の升目（一辺=半径）の周り3×3」に入るので、その升目の点だけを調べる。
         best_target = xp.empty((turns, total), xp.int64)
         best_distance = xp.empty((turns, total), xp.int64)
         accepted = xp.empty((turns, total), bool)
-        tables = [self._cell_table(qp, radius) for qp in qpoints]
         for lo in range(0, total, 20000):
             hi = min(total, lo + 20000)
-            reg = db["points_dev"][lo:hi].astype(dtype, copy=False)
-            reg_desc = db["desc"][lo:hi]
-            reg_cell = xp.floor(reg / radius).astype(xp.int64)
+            reg_all = db["points_dev"][lo:hi].astype(dtype, copy=False)
+            desc_all = db["desc"][lo:hi]
+            cell_all = xp.floor(reg_all / radius).astype(xp.int64)
             for t in range(turns):
-                qp, (cell_of, info) = qpoints[t], tables[t]
-                cand = self._neighbours(reg_cell, info)      # (行, 9K)、無しは -1
-                valid = cand >= 0
-                safe = xp.where(valid, cand, 0)
-                dx = qp[safe, 0] - reg[:, None, 0]
-                dy = qp[safe, 1] - reg[:, None, 1]
-                near = valid & (dx * dx + dy * dy <= radius ** 2)
-                del dx, dy
-                hamming = self._popcount(xp.bitwise_xor(qdesc_dev[safe], reg_desc[:, None, :]))
-                qc = cell_of[safe]
-                cell_order = ((qc[:, :, 1] - reg_cell[:, None, 1] + 1) * 3
-                              + (qc[:, :, 0] - reg_cell[:, None, 0] + 1))
-                key = hamming.astype(xp.int64) * span + (cell_order * nq + safe)
-                key = xp.where(near, key, xp.int64(big))
-                pick = xp.argmin(key, axis=1)
-                bkey = xp.take_along_axis(key, pick[:, None], axis=1)[:, 0]
-                target = xp.take_along_axis(safe, pick[:, None], axis=1)[:, 0]
-                has = bkey != big
-                dist = xp.where(has, bkey // span, 0)
-                best_target[t, lo:hi], best_distance[t, lo:hi] = target, dist
-                accepted[t, lo:hi] = has & (dist <= c.hamming)
-        best_target, best_distance, accepted = (self._to_host(best_target), self._to_host(best_distance),
-                                                self._to_host(accepted))
-        # ---- 1対1にする処理と RANSAC の前半（CPU、組ごと） ----
+                qp, (qcell, info) = qpoints[t], tables[t]
+                for rows, cand in self._candidate_groups(cell_all, info):
+                    reg, rc = reg_all[rows], cell_all[rows]
+                    valid = cand >= 0
+                    safe = xp.where(valid, cand, 0)
+                    ddx = qp[safe, 0] - reg[:, None, 0]
+                    ddy = qp[safe, 1] - reg[:, None, 1]
+                    near = valid & (ddx * ddx + ddy * ddy <= radius ** 2)
+                    del ddx, ddy
+                    hamming = self._popcount(xp.bitwise_xor(qdesc_dev[safe], desc_all[rows][:, None, :]))
+                    qc = qcell[safe]
+                    cell_order = ((qc[:, :, 1] - rc[:, None, 1] + 1) * 3 + (qc[:, :, 0] - rc[:, None, 0] + 1))
+                    key = hamming.astype(xp.int64) * span + (cell_order * nq + safe)
+                    key = xp.where(near, key, xp.int64(big))
+                    pick = xp.argmin(key, axis=1)
+                    bkey = xp.take_along_axis(key, pick[:, None], axis=1)[:, 0]
+                    has = bkey != big
+                    dist = xp.where(has, bkey // span, 0)
+                    g = rows + lo
+                    best_target[t, g] = xp.take_along_axis(safe, pick[:, None], axis=1)[:, 0]
+                    best_distance[t, g] = dist
+                    accepted[t, g] = has & (dist <= c.hamming)
+        # ---- 1対1にする処理（組ごとの CPU版：距離・登録点番号の順に並べ、未使用の撮影点だけ採用）を全組まとめて ----
         pairs = []
-        for di, registered in enumerate(registered_list):
-            lo, hi = db["offsets"][di], db["offsets"][di + 1]
-            for t, query in enumerate(query_rotations):
-                sources = np.flatnonzero(accepted[t, lo:hi])
-                targets = best_target[t, lo:hi][sources].astype(np.int64)
-                distances = best_distance[t, lo:hi][sources].astype(np.int64)
-                ranked = np.lexsort((sources, distances))
-                _, first = np.unique(targets[ranked], return_index=True)
-                keep = ranked[np.sort(first)]
-                matches = [cv2.DMatch(int(s), int(tg), float(d))
-                           for s, tg, d in zip(sources[keep], targets[keep], distances[keep])]
-                src = np.asarray([registered["points"][m.queryIdx] for m in matches], np.float64).reshape(-1, 2)
-                dst = np.asarray([query["points"][m.trainIdx] for m in matches], np.float64).reshape(-1, 2)
-                pairs.append(dict(di=di, t=t, matches=matches, src=src, dst=dst))
-        # ---- 2. RANSAC ----
-        if bc.ransac_mode == "best":
-            jobs, waiting = [], []
-            for p in pairs:
-                if len(p["src"]) < bc.min_consensus:
-                    p["ransac"] = (None, np.zeros(len(p["src"]), bool), {"trials": 0, "full_checks": 0, "best_consensus": 0})
-                    continue
-                params, details = self._best_hypotheses(p["src"], p["dst"], bc)
-                if params is None:
-                    p["ransac"] = (None, np.zeros(len(p["src"]), bool), details)
-                    continue
-                jobs.append((p["src"], p["dst"], params))
-                waiting.append((p, params, details))
-            counts = self._count_consensus(jobs, bc.geometry_tolerance_px ** 2) if jobs else []
-            for (p, params, details), cnt in zip(waiting, counts):
-                p["ransac"] = self._best_finish(p["src"], p["dst"], bc, params, cnt, details)
-        else:
-            for p in pairs:
-                p["ransac"] = T.paper_ransac(p["src"], p["dst"], bc)
+        for t in range(turns):
+            g = xp.flatnonzero(accepted[t])
+            tile = tile_of_row[g]
+            source = g - offsets_dev[tile]
+            target = best_target[t, g]
+            dist = best_distance[t, g]
+            order = xp.lexsort(xp.stack((source, dist, target, tile)))           # 組・撮影点ごとに (距離, 登録点) 順
+            first = xp.ones(len(order), bool)
+            if len(order) > 1:
+                first[1:] = (tile[order][1:] != tile[order][:-1]) | (target[order][1:] != target[order][:-1])
+            kept = order[first]
+            final = kept[xp.lexsort(xp.stack((source[kept], dist[kept], tile[kept])))]  # 組ごとに (距離, 登録点) 順
+            tile_h, src_h, tgt_h, dist_h, g_h = (self._to_host(a[final]) for a in (tile, source, target, dist, g))
+            bounds = np.searchsorted(tile_h, np.arange(ntiles + 1))
+            qpts = qhost[t]
+            for di in range(ntiles):
+                sl = slice(bounds[di], bounds[di + 1])
+                pairs.append(dict(di=di, t=t, sources=src_h[sl], targets=tgt_h[sl], distances=dist_h[sl],
+                                  src=np.asarray(db["points"][g_h[sl]], np.float64).reshape(-1, 2),
+                                  dst=np.asarray(qpts[tgt_h[sl]], np.float64).reshape(-1, 2)))
+        # ---- 2. RANSAC（数十組ずつまとめて GPU） ----
+        mode = "best" if bc.ransac_mode == "best" else "first"
+        work = [p for p in pairs if len(p["src"]) >= bc.min_consensus]
+        for p in pairs:
+            if len(p["src"]) < bc.min_consensus:
+                p["ransac"] = (None, np.zeros(len(p["src"]), bool), {"trials": 0, "full_checks": 0, "best_consensus": 0})
+        work.sort(key=lambda p: len(p["src"]))      # 点数の近い組をまとめて、埋め草（NaN）を減らす
+        for lo in range(0, len(work), 48):
+            group = work[lo:lo + 48]
+            for p, result in zip(group, self._ransac_group(group, bc, mode)):
+                p["ransac"] = result
         # ---- Homography（CPU、組ごと。compare_tiles と同じ） ----
         for p in pairs:
             mask = p["ransac"][1]
@@ -434,7 +584,7 @@ class MatchBackend:
             p["sane"] = T.homography_is_sane(p["homography"], c)
         # ---- 3. 一致割合（MatchBackend.validate_alignment と同じ式。GPUはまとめて） ----
         size = (c.tile_size, c.tile_size)
-        groups = [[] for _ in range(turns)]   # 回転ごとに、(組番号, 登録点の通し番号, 射影座標)
+        groups = [[] for _ in range(turns)]
         for index, p in enumerate(pairs):
             registered = registered_list[p["di"]]
             points1 = registered["points"]
@@ -468,22 +618,26 @@ class MatchBackend:
             # MatchBackend.validate_alignment と同じ精度：射影座標（float64）と撮影点の型の大きい方。
             pdtype = np.result_type(proj.dtype, next(iter(qdtypes)))
             qp = qpoints[t].astype(pdtype, copy=False)
-            cell_of, info = tables[t]
+            _, info = tables[t]
             for lo in range(0, len(proj), 20000):
-                a = xp.asarray(proj[lo:lo + 20000], dtype=pdtype)
-                # 5px以内の点も「射影点の升目（一辺=対応探索の半径）の周り3×3」に必ず入る。
-                cand = self._neighbours(xp.floor(a / radius).astype(xp.int64), info)
-                valid = cand >= 0
-                safe = xp.where(valid, cand, 0)
-                dx = qp[safe, 0] - a[:, None, 0]
-                dy = qp[safe, 1] - a[:, None, 1]
-                near = valid & (dx * dx + dy * dy <= bc.validation_radius_px ** 2)
-                del dx, dy
-                g = xp.asarray(global_rows[lo:lo + 20000])
-                hamming = self._popcount(xp.bitwise_xor(qdesc_dev[safe], db["desc"][g][:, None, :]))
-                row_near = self._to_host(near.any(axis=1))
-                row_good = self._to_host((near & (hamming <= bc.validation_hamming)).any(axis=1))
+                a_all = xp.asarray(proj[lo:lo + 20000], dtype=pdtype)
+                g_all = xp.asarray(global_rows[lo:lo + 20000])
                 who = owner[lo:lo + 20000]
+                row_near = np.zeros(len(who), bool)
+                row_good = np.zeros(len(who), bool)
+                # 5px以内の点も「射影点の升目（一辺=対応探索の半径）の周り3×3」に必ず入る。
+                for rows, cand in self._candidate_groups(xp.floor(a_all / radius).astype(xp.int64), info):
+                    a = a_all[rows]
+                    valid = cand >= 0
+                    safe = xp.where(valid, cand, 0)
+                    ddx = qp[safe, 0] - a[:, None, 0]
+                    ddy = qp[safe, 1] - a[:, None, 1]
+                    near = valid & (ddx * ddx + ddy * ddy <= bc.validation_radius_px ** 2)
+                    del ddx, ddy
+                    hamming = self._popcount(xp.bitwise_xor(qdesc_dev[safe], db["desc"][g_all[rows]][:, None, :]))
+                    rows_h = self._to_host(rows)
+                    row_near[rows_h] = self._to_host(near.any(axis=1))
+                    row_good[rows_h] = self._to_host((near & (hamming <= bc.validation_hamming)).any(axis=1))
                 near_any += np.bincount(who, weights=row_near, minlength=len(pairs)).astype(np.int64)
                 good_any += np.bincount(who, weights=row_good, minlength=len(pairs)).astype(np.int64)
         reports = [[None] * turns for _ in registered_list]
@@ -495,15 +649,31 @@ class MatchBackend:
                 result["fraction"] = result["hamming_le_100"] / result["denominator"]
                 result["success"] = result["fraction"] > bc.validation_threshold
             _, mask, info = p["ransac"]
-            matches = p["matches"]
+            count = len(p["sources"])
             reports[p["di"]][p["t"]] = {
                 "score": result["fraction"], "success": bool(result["success"]),
-                "candidate_matches": len(matches), "inliers": int(mask.sum()),
-                "inlier_fraction": int(mask.sum()) / len(matches) if matches else 0.0,
+                "candidate_matches": count, "inliers": int(mask.sum()),
+                "inlier_fraction": int(mask.sum()) / count if count else 0.0,
                 "ransac_trials": info["trials"], "ransac_full_checks": info["full_checks"],
                 "homography_sane": p["sane"], "validation": result,
-                "matches": matches, "mask": mask, "homography": p["homography"]}
+                "matches": LazyMatches(p["sources"], p["targets"], p["distances"]),
+                "mask": mask, "homography": p["homography"]}
         return reports
+
+
+class LazyMatches(Sequence):
+    """cv2.DMatch のリストと同じように使える（必要になった分だけ DMatch を作る）。"""
+
+    def __init__(self, sources, targets, distances):
+        self._s, self._t, self._d = sources, targets, distances
+
+    def __len__(self):
+        return len(self._s)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        return cv2.DMatch(int(self._s[index]), int(self._t[index]), float(self._d[index]))
 
 
 def make_backend(device: str):
