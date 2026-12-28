@@ -42,6 +42,11 @@ mask画像を必ず確認し、幅は評価前に決め、使用率比較中は�
 元2x2登録画像に写っていない外側目地付近の特徴は復元できない。
 旧db_cacheは中央目地を除いているため使わず、元gazou/dbから専用DBを作る。
 
+【隣のタイルでの確認（--neighbour-check、HANDOVER 9.24・9.25）】
+1タイルの照合の1位を仮の答えとし、写真に写っている隣のタイルも別に全登録タイルと照合する。
+隣のタイル自身の1位が、仮の答えの地点のその位置にあるはずのタイル・同じ回転なら一致。
+1枚でも一致すれば受理、なければ棄却（しきい値なし）。1タイルの結果は変えず、別の列に記録する。
+
 【評価】
 従来と同じ「選択後の全登録特徴点」を分母とする一致割合で地点を選ぶ。
 分母が変わる影響を確認するため、削減前の固定候補点数を分母とする値も保存。
@@ -79,6 +84,7 @@ try:
         detect_tile_quads, compare_tiles, rotate_features, draw_pair,
     )
     from gpu_match import make_backend, describe as describe_backend
+    import neighbour_check as nc
 except ImportError as exc:
     print("OpenCV・NumPyと、同じフォルダのstep3_senko_saigen.py・最新版step4_teian.pyが必要です。")
     print(exc)
@@ -560,6 +566,82 @@ def homography_text(matrix) -> str:
     return ";".join(f"{v:.9g}" for v in values) if values.size == 9 and np.isfinite(values).all() else ""
 
 
+def match_all(selected_db, query_selected: dict, c: Config, backend=None):
+    """撮影タイル1枚を全登録タイル×4回転と照合する。戻り値は reports[登録タイル番号][回転]。"""
+    rotations = [rotate_features(query_selected, turn, c.canvas_size) for turn in range(4)]
+    if backend is not None and hasattr(backend, "compare_all"):
+        return backend.compare_all(selected_db, rotations, matching_config(c))
+    return [[compare_tiles(r, q, matching_config(c), backend=backend) for q in rotations] for r in selected_db]
+
+
+def check_neighbours(image, main_quad, candidates, hypothesis: dict, keep: float, selected_db, c: Config,
+                     backend=None, cache: dict | None = None, stop_at_first: bool = False) -> dict:
+    """1タイルの照合の1位（仮の答え）を、写真に写っている隣のタイルで確かめる（ルールは neighbour_check.py）。
+
+    hypothesis：1位の floor・location・tile・turns（rotate_features の回数）。正解ラベルは使わない。
+    candidates：自動検出の候補の四隅（なければ格子の延長だけで隣の四隅を決める）。
+    cache：隣のタイルの特徴点。使用率を変えても抽出は1回で済むよう、呼び出し側が辞書を渡して使い回す。
+    stop_at_first：1枚一致した時点でやめる（受理・棄却は変わらない。速さ優先のとき）。
+    """
+    started = time.perf_counter()
+    cache = {} if cache is None else cache
+    home = hypothesis["floor"], hypothesis["location"]
+    rows, checked, agreed = [], 0, 0
+    for side in nc.SIDES:
+        expected = nc.expected_tile(hypothesis["tile"], hypothesis["turns"], side)
+        row = {"side": side, "status": "outside_2x2", "expected_floor_of_hypothesis": home[0],
+               "expected_location_of_hypothesis": home[1], "expected_tile_of_hypothesis": expected,
+               "expected_rotation_ccw": hypothesis["turns"] * 90, "agrees": None, "quad_source": None,
+               "query_features": None, "expected_score_percent": None, "expected_inliers": None,
+               "top_floor": None, "top_location": None, "top_tile": None, "top_rotation_ccw": None,
+               "top_score_percent": None, "top_inliers": None, "quad": None}
+        rows.append(row)
+        if expected is None:
+            continue
+        if stop_at_first and agreed:
+            row["status"] = "skipped_already_accepted"
+            continue
+        if side not in cache:
+            place = nc.neighbour_quad(main_quad, side, image.shape, candidates)
+            if place["status"] == "ok":
+                try:
+                    place["pool"] = extract_pool(image, place["quad"], c)
+                except (ValueError, cv2.error):
+                    place["status"] = "bad_shape"
+            cache[side] = place
+        place = cache[side]
+        row.update(status=place["status"], quad_source=place.get("source"))
+        if place["status"] != "ok":
+            continue
+        query = choose_features(place["pool"], keep, c)
+        row.update(query_features=len(query["points"]),
+                   quad=";".join(f"{x:.2f},{y:.2f}" for x, y in place["quad"]))
+        if len(query["points"]) < nc.MIN_POINTS:
+            row["status"] = "too_few_points"
+            continue
+        checked += 1
+        best = None
+        for registered, reports in zip(selected_db, match_all(selected_db, query, c, backend)):
+            for turns, report in enumerate(reports):
+                # 隣のタイルの四隅の開始角のずれを足し、選んだタイルの向きでの回転にそろえる。
+                aligned = (turns + place["turn_offset"]) % 4
+                rank = report["score"], report["inliers"]
+                if best is None or rank > best[0]:
+                    best = rank, registered, aligned
+                if (location_key(registered) == home and registered["tile_index"] == expected
+                        and aligned == hypothesis["turns"]):
+                    row.update(expected_score_percent=rank[0] * 100, expected_inliers=rank[1])
+        rank, top, aligned = best
+        agrees = (rank[0] > 0 and location_key(top) == home and top["tile_index"] == expected
+                  and aligned == hypothesis["turns"])
+        agreed += agrees
+        row.update(agrees=int(agrees), top_floor=top.get("floor"), top_location=top["location"],
+                   top_tile=top["tile_index"], top_rotation_ccw=aligned * 90,
+                   top_score_percent=rank[0] * 100, top_inliers=rank[1])
+    return {"accepted": agreed > 0, "checked": checked, "agreed": agreed, "rows": rows,
+            "seconds": time.perf_counter() - started}
+
+
 def run_condition(db_pools, query_pools, keep: float, c: Config, output: Path, args):
     check_evaluation_labels(args, db_pools)
     output.mkdir(parents=True, exist_ok=False)
@@ -650,6 +732,23 @@ def run_condition(db_pools, query_pools, keep: float, c: Config, output: Path, a
                "query_surface_features_total": sum(p["selected_surface"] for p in selected_queries),
                "tile_pair_comparisons": len(rows), "orientation_comparisons": len(rows) * 4,
                "selection_seconds": selection_seconds, "matching_seconds": matching_seconds}
+    context = getattr(args, "neighbour_context", None)
+    neighbour = None
+    if context is not None:
+        qi = top["row"]["query_tile"]
+        hypothesis = {"floor": top_floor, "location": top_location, "tile": top["row"]["db_tile"], "turns": top["turns"]}
+        neighbour = check_neighbours(context["image"], query_pools[qi - 1]["quad"], context["candidates"], hypothesis,
+                                     keep, selected_db, c, backend, context["pools"].setdefault(qi, {}))
+        # 1タイルの結果（上の列）は変えない。6%基準とは無関係に、隣のタイルの一致だけで受理・棄却を決める。
+        summary.update(neighbour_accepted=int(neighbour["accepted"]), neighbour_checked=neighbour["checked"],
+                       neighbour_agreed=neighbour["agreed"],
+                       neighbour_label=(location_text(top_floor, top_location, top["row"]["db_tile"])
+                                        if neighbour["accepted"] else "該当なし"),
+                       neighbour_correct_identification=(
+                           int(neighbour["accepted"] and expected_location_matches(top["row"], args))
+                           if args.expected_db is not None else None),
+                       neighbour_seconds=neighbour["seconds"])
+        write_csv(output / "neighbour_check.csv", neighbour["rows"])
     write_csv(output / "all_tile_results.csv", rows)
     write_csv(output / "feature_counts.csv", feature_rows)
     write_csv(output / "location_scores.csv", [{"floor": key[0], "location": key[1], **data["row"]}
@@ -665,6 +764,10 @@ def run_condition(db_pools, query_pools, keep: float, c: Config, output: Path, a
              f"削減前の固定候補点を分母とする一致割合：{summary['fixed_pool_score_percent']:.2f}%",
              f"撮影側使用点数：目地{summary['query_grout_features_total']} / タイル面{summary['query_surface_features_total']}",
              f"照合時間：{matching_seconds:.2f}秒（共有の特徴抽出・画像保存を含まない）"]
+    if neighbour is not None:
+        lines.append(f"隣のタイルでの確認：{'受理' if neighbour['accepted'] else '棄却'}"
+                     f"（仮の答え {location_text(top_floor, top_location, top['row']['db_tile'])}、"
+                     f"確かめた隣{neighbour['checked']}枚のうち一致{neighbour['agreed']}枚、{neighbour['seconds']:.2f}秒）")
     if args.expected_db is not None:
         truth_floor = expected_floor
         if truth_floor is None and len({p.get('floor') for p in db_pools}) == 1:
@@ -726,7 +829,23 @@ def japanese_summary(rows: list[dict]) -> list[dict]:
             "登録側で使用した目地上の点数（合計）": row["db_grout_features_total"],
             "照合時間（秒）": row["matching_seconds"],
         })
+        if "neighbour_accepted" in row:
+            result[-1].update({
+                "隣のタイルでの確認": "受理" if row["neighbour_accepted"] else "棄却",
+                "隣のタイルでの確認後の推定位置": row["neighbour_label"],
+                "確かめた隣のタイル数": row["neighbour_checked"],
+                "一致した隣のタイル数": row["neighbour_agreed"],
+                "隣のタイルの確認時間（秒）": row["neighbour_seconds"],
+            })
     return result
+
+
+def detection_candidates(path_text) -> list[np.ndarray]:
+    """step4_auto_grout.py の detection.json から候補の四隅を読む。指定がなければ空（格子の延長だけを使う）。"""
+    if not path_text:
+        return []
+    data = json.loads(resolve_path(path_text).read_text(encoding="utf-8"))
+    return [parse_quad(row["points_argument"]) for row in data["candidates"]]
 
 
 def run_sweep(args, runtime: Config) -> list[dict]:
@@ -740,6 +859,10 @@ def run_sweep(args, runtime: Config) -> list[dict]:
         "step4_grout_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
     query_pools, detection = prepare_queries(args, c, output)
     query_preprocess_seconds = time.perf_counter() - clock
+    args.neighbour_context = None
+    if getattr(args, "neighbour_check", False):
+        args.neighbour_context = {"image": read_image(resolve_path(args.satsuei)), "pools": {},
+                                  "candidates": detection_candidates(getattr(args, "neighbour_detection", None))}
     warnings = []
     if not sum(int(p["on_grout"].sum()) for p in query_pools):
         warnings.append("撮影側の目地上候補点が0です。使用率を変えても撮影点は変わりません。目地マスクを確認してください。")
@@ -764,6 +887,8 @@ def run_sweep(args, runtime: Config) -> list[dict]:
         "opencv_version": cv2.__version__, "numpy_version": np.__version__,
         "python_version": sys.version.split()[0],
         "matching_device": describe_backend(getattr(args, "match_backend", None)),
+        "neighbour_check": args.neighbour_context is not None,
+        "neighbour_detection": getattr(args, "neighbour_detection", None),
         "db_load_seconds_shared": db_load_seconds,
         "query_preprocess_seconds_shared": query_preprocess_seconds,
         "elapsed_seconds_total": elapsed, "conditions": results, "warnings": warnings,
@@ -778,7 +903,9 @@ def run_sweep(args, runtime: Config) -> list[dict]:
              "使用率 / 推定位置（階・地点・タイル） / 選択点分母の一致割合 / 固定点分母の一致割合 / 撮影目地点数 / 照合秒"]
     for row in results:
         lines.append(f"{row['grout_keep_percent']:g}% / {row['predicted_label']} / {row['score_percent']:.2f}% / "
-                     f"{row['fixed_pool_score_percent']:.2f}% / {row['query_grout_features_total']}点 / {row['matching_seconds']:.2f}秒")
+                     f"{row['fixed_pool_score_percent']:.2f}% / {row['query_grout_features_total']}点 / {row['matching_seconds']:.2f}秒"
+                     + (f" / 隣のタイルでの確認：{'受理' if row['neighbour_accepted'] else '棄却'}"
+                        f"（一致{row['neighbour_agreed']}/{row['neighbour_checked']}枚）" if "neighbour_accepted" in row else ""))
     lines.extend(warnings)
     lines.extend(["図の色：緑=使用するタイル面特徴点、橙=使用する目地特徴点、灰=除いた目地特徴点。",
                   "赤い帯=幾何的に作った目地領域。水色の枠=1タイルの境界。",
@@ -853,6 +980,37 @@ def self_test() -> None:
         ignore = {"matching_seconds", "selection_seconds", "elapsed_seconds", "output"}
         assert {k: v for k, v in same_calc.items() if k not in ignore} == \
                {k: v for k, v in first.items() if k not in ignore}, "GPU方式の照合結果がCPU版と違います。"
+        # 隣のタイルでの確認：写真を90度ずつ回しても、4タイルのどれを選んでも、隣2枚が一致して受理されること。
+        # 隣のタイルだけ別の床に置き換えた写真では棄却されること。1タイルの結果は確認の有無で変わらないこと。
+        args.match_backend = make_backend("numpy")
+        args.expected_db = args.expected_tile = None
+        margin, size = 60, image.shape[0]
+        photo = cv2.copyMakeBorder(image, margin, margin, margin, margin, cv2.BORDER_REFLECT)
+        other = cv2.copyMakeBorder(cv2.cvtColor(cv2.GaussianBlur(rng.integers(35, 220, (size, size), np.uint8),
+                                   (3, 3), .6), cv2.COLOR_GRAY2BGR), margin, margin, margin, margin, cv2.BORDER_REFLECT)
+        side = photo.shape[0]
+        for number, (turn, tile) in enumerate([(0, 1), (1, 1), (2, 1), (3, 1), (0, 4), (1, 2), (3, 3)]):
+            x0, y0 = margin + 400 * ((tile - 1) % 2), margin + 400 * ((tile - 1) // 2)
+            corners = np.float32([[x0, y0], [x0 + 399, y0], [x0 + 399, y0 + 399], [x0, y0 + 399]])
+            fake = other.copy()
+            fake[y0 - 20:y0 + 420, x0 - 20:x0 + 420] = photo[y0 - 20:y0 + 420, x0 - 20:x0 + 420]
+            for _ in range(turn):  # np.rot90 と同じ向きに四隅も回す：(x, y) → (y, S-1-x)
+                corners = np.column_stack((corners[:, 1], side - 1 - corners[:, 0]))
+            for kind, source in (("本物", photo), ("隣だけ別の床", fake)):
+                shot = np.rot90(source, turn).copy()
+                tile_pool = extract_pool(shot, corners, c)
+                args.neighbour_context = {"image": shot, "candidates": [], "pools": {}}
+                checked = run_condition(loaded, [tile_pool], 0, c, root / f"隣_{number}_{kind}", args)
+                assert checked["best_db_tile"] == tile, (turn, tile, checked["best_db_tile"])
+                assert checked["neighbour_checked"] == 2
+                assert checked["neighbour_agreed"] == (2 if kind == "本物" else 0), (turn, tile, kind, checked)
+                assert checked["neighbour_accepted"] == int(kind == "本物")
+        args.neighbour_context = None
+        plain = run_condition(loaded, [tile_pool], 0, c, root / "隣_確認なし", args)
+        assert plain == {k: v for k, v in checked.items() if not k.startswith("neighbour_")} | {
+            k: plain[k] for k in ("matching_seconds", "selection_seconds")}, "隣の確認で1タイルの結果が変わりました。"
+        del args.match_backend
+        args.expected_db, args.expected_tile = 1, 1
         # 同じ地点・タイル番号を持つ2階分のキャッシュ。複製は自己テストの一時領域だけ。
         import shutil
         other_cache = root / "別階DB"
@@ -912,6 +1070,7 @@ def self_test() -> None:
                  for folder in (cache, other_cache) for path in folder.rglob("*") if path.is_file()}
         assert before == after, "照合が登録DBを書き換えました。"
     print("自己テスト成功：目地候補の保持、段階削減、タイル面固定、RANSAC、DB保存、正解ラベルの独立性。")
+    print("隣のタイルの確認テスト成功：90度回転・タイル番号の対応、隣だけ別の床の棄却、1タイルの結果が変わらないこと。")
     print("複数階テスト成功：同番号の区別、全階比較、階・地点・タイル出力、順序・正解階からの独立性、DB不変。")
     print("※実画像での精度評価や目地自動検出の保証ではありません。")
 
@@ -954,7 +1113,12 @@ def main() -> None:
     parser.add_argument("--output", help="新規の結果フォルダ。省略時は日時付き")
     parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu",
                         help="照合の対応探索・一致割合をGPU（CuPy）で計算する。結果はCPUと同じ（gpu_match.py参照）")
+    parser.add_argument("--neighbour-check", action="store_true",
+                        help="1位の答えを、写真に写っている隣のタイルで確かめて受理・棄却を決める（HANDOVER 9.25）。1タイルの結果は変えない")
+    parser.add_argument("--neighbour-detection", help="step4_auto_grout.py の detection.json。検出済みの候補が隣のタイルと重なれば四隅に使う")
     args = parser.parse_args()
+    if args.neighbour_detection and not args.neighbour_check:
+        parser.error("--neighbour-detection は --neighbour-check と一緒に指定してください。")
     c = Config(tile_size=args.tile_size, context=args.context, grout_half_width=args.grout_half_width,
                features_per_tile=args.features_per_tile, fast_threshold=args.fast_threshold,
                spatial_radius=args.spatial_radius, hamming=args.hamming, threshold=args.threshold,

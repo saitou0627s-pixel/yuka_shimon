@@ -851,6 +851,8 @@ def run_sweep(args, row, image_path, shape, output):
     if args.expected_tile is not None:
         command += ["--expected-tile", str(args.expected_tile)]
     command += ["--device", args.device, "--ransac-mode", args.ransac_mode]
+    if args.neighbour_check:
+        command += ["--neighbour-check", "--neighbour-detection", str(output / "detection.json")]
     (output / "sweep_command.json").write_text(json.dumps(command, ensure_ascii=False, indent=2), encoding="utf-8")
     print("自動検出した第1候補を、既存の目地使用率比較へ渡します。", flush=True)
     completed = subprocess.run(command, cwd=str(BASE), check=False)
@@ -930,6 +932,8 @@ def main():
                         help="--run-sweepの照合をGPUで計算する（step4_teian_grout.pyへ渡す。結果はCPUと同じ）")
     parser.add_argument("--ransac-mode", choices=("first", "best"), default="first",
                         help="--run-sweepのRANSAC（step4_teian_grout.pyへ渡す）。best：最後まで回して対応数最大のモデル")
+    parser.add_argument("--neighbour-check", action="store_true",
+                        help="--run-sweepで、1位の答えを隣のタイルで確かめる（step4_teian_grout.pyへ渡す。HANDOVER 9.25）")
     parser.add_argument("--expected-db", type=int, help="評価表示専用。検出・候補選択には使わない")
     parser.add_argument("--expected-tile", type=int, help="評価表示専用")
     parser.add_argument("--max-side", type=int, default=1280)
@@ -968,6 +972,8 @@ def main():
         return
     if not args.satsuei:
         parser.error("--satsueiを指定してください。")
+    if args.neighbour_check and not args.run_sweep:
+        parser.error("--neighbour-check は --run-sweep と一緒に指定してください。")
     if args.compare_rankings and args.run_sweep:
         parser.error("--compare-rankingsは検出選択の比較専用です。--run-sweepとは同時指定できません。")
     c = Config(**{k: getattr(args, k) for k in Config.__dataclass_fields__})

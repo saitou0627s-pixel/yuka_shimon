@@ -9,9 +9,11 @@ r"""写真1枚・目地使用率1条件を素早く照合する常駐プログ�
 --score-margin 1 --multi-cell-check）。結果のファイルは書き出さない（速さ優先。詳しく見るときは --sweep を使う）。
 
 使い方（yuka_shimon フォルダで）：
-  & $env:USERPROFILE\.venvs\yuka_shimon\Scripts\python.exe -u quick_match.py --keep 0 --ransac-mode best
+  & $env:USERPROFILE\.venvs\yuka_shimon\Scripts\python.exe -u quick_match.py --keep 0 --ransac-mode best --neighbour-check
   → 「写真>」に画像のパス（例 gazou\satsuei\satsuei3_1.jpg）を入れて Enter。空行または q で終了。
   --images a.jpg b.jpg を付けると、その写真を順に照合して終了する（時間の計測用）。
+  --neighbour-check：1位の答えを写真に写っている隣のタイルで確かめ、1枚でも一致すれば受理する（HANDOVER 9.25）。
+  1枚一致した時点でやめるので、受理になる写真ほど速い（受理・棄却は --sweep と同じ）。
 """
 from __future__ import annotations
 
@@ -56,6 +58,8 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--margin", type=float, default=4.0,
                         help="参考表示：1位と別地点の最良との一致割合の差がこれ以上なら受理（HANDOVER 9.13・9.16）")
+    parser.add_argument("--neighbour-check", action="store_true",
+                        help="1位の答えを隣のタイルで確かめて受理・棄却を決める（HANDOVER 9.25）")
     parser.add_argument("--default-detection", action="store_true",
                         help="検出を step4_auto_grout.py の既定設定にする（9.15の選び方を使わない）")
     parser.add_argument("--images", nargs="*", help="指定した写真を順に照合して終了（計測用）")
@@ -90,7 +94,8 @@ def main():
             print(f"{path_text}：タイルを検出できませんでした（検出{t2 - t1:.2f}秒）", flush=True)
             return
         # step4_auto_grout.py --run-sweep と同じく、四隅を小数2桁の文字列にしてから読む。
-        quad = parse_quad(";".join(f"{x:.2f},{y:.2f}" for x, y in found[0]["quad_original"]))
+        quads = [parse_quad(";".join(f"{x:.2f},{y:.2f}" for x, y in r["quad_original"])) for r in found]
+        quad = quads[0]
         pool = tg.extract_pool(image, quad, c)
         query = tg.choose_features(pool, args.keep, c)
         rotations = [rotate_features(query, t, c.canvas_size) for t in range(4)]
@@ -107,8 +112,17 @@ def main():
         print(f"{path_text}：1位 {label}（一致割合{score:.1f}%、別地点の最良{second:.1f}%、差{score - second:.1f}pt）"
               f" / 6%基準：{'受理' if accepted6 else '該当なし'} / 差{args.margin:g}pt基準：{'受理' if accepted_margin else '該当なし'}",
               flush=True)
-        print(f"  時間：読込{t1 - t0:.2f}秒・検出{t2 - t1:.2f}秒・特徴点{t3 - t2:.2f}秒・照合{t4 - t3:.2f}秒・"
-              f"合計{t4 - t0:.2f}秒", flush=True)
+        extra = ""
+        if args.neighbour_check:
+            hypothesis = {"floor": floor, "location": location, "tile": top["row"]["tile"], "turns": top["turns"]}
+            checked = tg.check_neighbours(image, quad, quads, hypothesis, args.keep, selected_db, c, backend,
+                                          stop_at_first=True)
+            sides = "・".join(f"{tg.nc.SIDE_TEXT[r['side']]}{'○' if r['agrees'] else '×'}"
+                             for r in checked["rows"] if r["agrees"] is not None) or "確かめられる隣が写っていない"
+            print(f"  隣のタイルでの確認：{'受理 → ' + label if checked['accepted'] else '棄却（該当なし）'}（{sides}）", flush=True)
+            extra = f"隣の確認{checked['seconds']:.2f}秒・"
+        print(f"  時間：読込{t1 - t0:.2f}秒・検出{t2 - t1:.2f}秒・特徴点{t3 - t2:.2f}秒・照合{t4 - t3:.2f}秒・{extra}"
+              f"合計{time.perf_counter() - t0:.2f}秒", flush=True)
 
     if args.images:
         for path_text in args.images:
