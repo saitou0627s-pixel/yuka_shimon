@@ -56,6 +56,8 @@ import cv2
 import numpy as np
 
 BASE = Path(__file__).resolve().parent
+# --tile-size-check：正方形とみなす縦横の比の上限。
+MAX_SQUARE_RATIO = 1.2
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,9 @@ class Config:
     wall_texture: float = 0.45  # 辺の外側の細かな模様の量（画像全体の中央値に対する比）の下限。暫定値。
     multi_cell_check: bool = False  # 縦か横が格子の何マス分かを推定し、明らかな2枚分以上の候補を除く（既定はオフ）
     max_cell_ratio: float = 1.8  # これ以上のマス数の候補を除く。暫定値（HANDOVER 9.14・9.15の15枚で決めた）
+    tile_size_check: bool = False  # 床の上での大きさで1枚のタイルかを調べ、複数枚分は1枚ずつに分ける（既定はオフ、HANDOVER 9.27）
+    focal_ratio: float = 0.765  # カメラの焦点距離÷画像の長辺。撮影に使ったスマホの値（写真96枚の消失点から推定した中央値）
+    tile_side: float = 0.397  # 床のタイルの1辺÷カメラの高さ（写真90枚の中央値）。この値の1/√2～√2倍を1枚とみなす
 
 
 def path_of(value: str) -> Path:
@@ -406,7 +411,69 @@ def order_quad(points):
     return np.roll(p, -int(np.argmin(p.sum(axis=1))), axis=0)
 
 
-def enumerate_quads(gray, records, families, c):
+def floor_coordinates(quad, vps, shape, c):
+    """四隅を床の平面上の3次元の点に直す（カメラの高さ＝1）。戻り値は点とカメラ行列。"""
+    height, width = shape
+    f = c.focal_ratio * max(height, width)
+    camera = np.array([[f, 0, width / 2], [0, f, height / 2], [0, 0, 1]])
+    normal = camera.T @ np.cross(np.asarray(vps[0], float), np.asarray(vps[1], float))
+    length = np.linalg.norm(normal)
+    if length < 1e-12:
+        return None, camera
+    rays = np.c_[np.asarray(quad, float), np.ones(4)] @ np.linalg.inv(camera).T
+    depth = rays @ (normal / length)
+    if np.abs(depth).min() < 1e-9:
+        return None, camera
+    return rays / depth[:, None], camera
+
+
+def split_into_tiles(quad, vps, shape, c):
+    """候補の四隅が床の上で縦・横それぞれ何枚分かを求め、1枚ずつの四隅に分ける（--tile-size-check 用）。
+
+    床のタイルは正方形で大きさがそろっているので、1枚分に直した辺の長さが tile_side の1/√2～√2倍で、
+    縦横の比が MAX_SQUARE_RATIO 以内のものだけを認める。戻り値は（1枚ずつの四隅、1枚分の縦横の長さ）。
+    タイルの大きさに合わない候補は（[], 長さ）。
+    """
+    points, camera = floor_coordinates(quad, vps, shape, c)
+    if points is None:
+        return [], None
+    lengths = np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1)
+    sides = np.array([lengths[0] + lengths[2], lengths[1] + lengths[3]]) / 2
+    counts = np.maximum(1, np.rint(sides / c.tile_side)).astype(int)
+    unit = sides / counts
+    if (unit.min() < c.tile_side / math.sqrt(2) or unit.max() > c.tile_side * math.sqrt(2)
+            or unit.max() / unit.min() > MAX_SQUARE_RATIO):
+        return [], unit.tolist()
+    if counts.prod() == 1:
+        return [quad], unit.tolist()
+
+    def image_point(s, t):
+        p = camera @ ((1 - s) * (1 - t) * points[0] + s * (1 - t) * points[1]
+                      + s * t * points[2] + (1 - s) * t * points[3])
+        return p[:2] / p[2]
+
+    m, n = counts
+    return [order_quad([image_point(i / m, j / n), image_point((i + 1) / m, j / n),
+                        image_point((i + 1) / m, (j + 1) / n), image_point(i / m, (j + 1) / n)])
+            for i in range(m) for j in range(n)], unit.tolist()
+
+
+def keep_single_tiles(candidates, vps, shape, c):
+    """1枚のタイルの候補だけを残す。1枚もなければ、複数枚分の候補を1枚ずつに分けたものを使う。"""
+    single, divided = [], []
+    for r in candidates:
+        quads, unit = split_into_tiles(r["quad"], vps, shape, c)
+        for quad in quads:
+            row = dict(r, quad=quad, tile_sides=unit, split_from=len(quads))
+            if len(quads) > 1:
+                row["area"] = abs(float(cv2.contourArea(quad)))
+            (single if len(quads) == 1 else divided).append(row)
+    details = dict(before=len(candidates), single=len(single), divided=len(divided),
+                   used_divided=not single and bool(divided))
+    return single or divided, details
+
+
+def enumerate_quads(gray, records, families, c, vps=None, diagnostics=None):
     if len(families) != 2:
         return []
     groups = [sorted(f, key=lambda i: records[i]["score"] * math.sqrt(records[i]["length"]),
@@ -483,6 +550,11 @@ def enumerate_quads(gray, records, families, c):
                                    side_support=supports,
                                    side_width=[r["width"] for r in sides],
                                    outer_texture=outer))
+    if c.tile_size_check:
+        # 重複の除去・件数の上限より前に調べ、正しい1枚が誤った候補に押し出されないようにする。
+        candidates, size_details = keep_single_tiles(candidates, vps, gray.shape, c)
+        if diagnostics is not None:
+            diagnostics.update(size_details)
     candidates.sort(key=lambda r: r["score"], reverse=True)
     accepted = []
     for r in candidates:
@@ -622,7 +694,8 @@ def detect(image, c):
     extracted = time.perf_counter()
     families, vps = vp_families(records, gray.shape, c)
     classified = time.perf_counter()
-    candidates = enumerate_quads(gray, records, families, c)
+    tile_size = {}
+    candidates = enumerate_quads(gray, records, families, c, vps, tile_size)
     multi_cell = None
     if c.multi_cell_check:
         for r, ratio in zip(candidates, cell_ratios(records, families, vps, [r["quad"] for r in candidates])):
@@ -635,6 +708,8 @@ def detect(image, c):
     candidates, candidate_ranking = rank_candidates(candidates, c, gray.size)
     if multi_cell is not None:
         candidate_ranking["multi_cell_check"] = multi_cell
+    if c.tile_size_check:
+        candidate_ranking["tile_size_check"] = tile_size
     # 実際のresize寸法に合わせてx,yを別々に復元する。
     xy_scale = np.array([work.shape[1] / image.shape[1], work.shape[0] / image.shape[0]])
     for r in candidates:
@@ -696,7 +771,8 @@ def save_results(image, result, output, c):
                          side_support=r["side_support"],
                          estimated_band_offset_px=r["side_width"],
                          outer_texture_ratio=r.get("outer_texture"),
-                         cell_ratio=r.get("cell_ratio")))
+                         cell_ratio=r.get("cell_ratio"),
+                         tile_sides=r.get("tile_sides"), split_from=r.get("split_from")))
     save_image(output / "04_detected_tiles.jpg", overlay)
     report = dict(config=asdict(c), source_shape_hw=list(image.shape[:2]),
                   work_shape_hw=list(result["work"].shape[:2]),
@@ -721,6 +797,10 @@ def save_results(image, result, output, c):
              "2枚分以上の候補の除外：" + (f"あり（縦か横が{c.max_cell_ratio:g}マス以上の候補を除外、"
                                        f"{result['candidate_ranking'].get('multi_cell_check', {}).get('excluded', 0)}件除外）"
                                        if c.multi_cell_check else "なし（従来方式）"),
+             "床の上での大きさの確認：" + (("あり（1枚分の大きさの候補がないため、複数枚分の候補を1枚ずつに分けた）"
+                                       if result["candidate_ranking"]["tile_size_check"].get("used_divided")
+                                       else "あり（1枚分の大きさの候補だけを使用）")
+                                      if c.tile_size_check else "なし（従来方式）"),
              f"線分候補の選択：{selection['mode']}（評価上限500本）",
              f"評価線分：Hough {sources['hough']['evaluated']}本 / LSD {sources['lsd']['evaluated']}本",
              f"目地条件を通過：{selection['passed_band_filter']}本 / 統合後：{len(result['records'])}本",
@@ -918,6 +998,33 @@ def self_test():
     assert detect(image, replace(c, wall_check=True))["candidates"], "壁判定ありで合成の床を検出できません。"
     wall_adjacent = sum(r["quad_original"][:, 1].min() < 250 for r in plain_walled)
     print(f"自己テスト 壁判定: 判定なしで幅木に接する候補{wall_adjacent}件 → 判定ありで0件")
+    # 床の上での大きさ：既知のカメラで床を写し、目地を1本おきに消して1枚分の候補が出ないようにする。
+    sized = replace(c, tile_size_check=True, candidate_ranking="near-clear", score_margin=1)
+    scale = 200 / c.tile_side  # 床の図の1マス＝200画素、カメラの高さ＝1
+    tilt = math.radians(35)
+    camera = np.array([[c.focal_ratio * 1000, 0, 375], [0, c.focal_ratio * 1000, 500], [0, 0, 1]])
+    rotation = np.array([[1, 0, 0], [0, math.cos(tilt), math.sin(tilt)], [0, -math.sin(tilt), math.cos(tilt)]])
+    plane = np.array([[1 / scale, 0, -800 / scale], [0, 1 / scale, -1150 / scale], [0, 0, 1]])
+    to_photo = camera @ rotation @ plane
+    for label, rows in (("1枚分の候補あり", range(100, 1600, 200)), ("2枚分の候補だけ", range(100, 1600, 400))):
+        drawing = np.full((1600, 1600), 180, np.uint8)
+        for y in rows:
+            cv2.line(drawing, (0, y), (1599, y), 35, 6)
+        for x in range(100, 1600, 200):
+            cv2.line(drawing, (x, 0), (x, 1599), 35, 6)
+        photo = cv2.cvtColor(cv2.warpPerspective(drawing, to_photo, (750, 1000), borderValue=180), cv2.COLOR_GRAY2BGR)
+        found = detect(photo, sized)["candidates"]
+        assert found, f"大きさの確認（{label}）でタイルを検出できません。"
+        squares = [np.float32([[x, y], [x + 200, y], [x + 200, y + 200], [x, y + 200]])
+                   for x in range(100, 1400, 200) for y in range(100, 1400, 200)]
+        overlaps = []
+        for square in squares:
+            truth = cv2.perspectiveTransform(square[None], to_photo)[0]
+            overlap, _ = cv2.intersectConvexConvex(found[0]["quad_original"].astype(np.float32), truth)
+            overlaps.append(overlap / max(cv2.contourArea(truth) + found[0]["area"] - overlap, 1))
+        assert max(overlaps) > 0.85, f"大きさの確認（{label}）の四隅誤差が大きい：{max(overlaps)}"
+        assert (found[0]["split_from"] > 1) == (label == "2枚分の候補だけ")
+        print(f"自己テスト 大きさの確認（{label}）: 第1候補IoU={max(overlaps):.3f}、分割前{found[0]['split_from']}枚分")
     print("自己テスト成功。合成画像の検証であり、実際の床での成功を保証しません。")
 
 
@@ -965,6 +1072,12 @@ def main():
                         help="候補の縦・横が格子の何マス分かを推定し、明らかな2枚分以上の候補を除く（既定はオフ）")
     parser.add_argument("--max-cell-ratio", type=float, default=1.8,
                         help="--multi-cell-check で除くマス数の下限。1より大きい値（暫定値1.8）")
+    parser.add_argument("--tile-size-check", action="store_true",
+                        help="床の上での大きさで1枚のタイルかを調べ、複数枚分の候補は1枚ずつに分ける（既定はオフ。HANDOVER 9.27）")
+    parser.add_argument("--focal-ratio", type=float, default=Config.focal_ratio,
+                        help="--tile-size-check で使う焦点距離÷画像の長辺。スマホやレンズを変えたら測り直す（既定0.765）")
+    parser.add_argument("--tile-side", type=float, default=Config.tile_side,
+                        help="--tile-size-check で使うタイルの1辺÷カメラの高さ（既定0.397）")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -991,6 +1104,10 @@ def main():
         raise ValueError("wall-textureは0～1の値です。")
     if not math.isfinite(c.max_cell_ratio) or c.max_cell_ratio <= 1:
         raise ValueError("max-cell-ratioは1より大きい値です。")
+    if c.tile_size_check and c.multi_cell_check:
+        raise ValueError("--tile-size-check と --multi-cell-check は、どちらか一つだけ指定してください。")
+    if not all(math.isfinite(v) and 0.05 < v < 5 for v in (c.focal_ratio, c.tile_side)):
+        raise ValueError("focal-ratio・tile-sideは0.05～5の値です。")
     image_path = path_of(args.satsuei)
     image = read_image(image_path)
     output = path_of(args.output) if args.output else BASE / "kekka" / ("auto_grout_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))

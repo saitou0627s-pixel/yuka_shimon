@@ -6,7 +6,7 @@ r"""写真1枚・目地使用率1条件を素早く照合する常駐プログ�
 
 照合の計算・結果の選び方は step4_teian_grout.py --sweep（run_condition）と同じ。検出は step4_auto_grout.py と同じ。
 既定の検出設定は HANDOVER 9.15 の選び方（--wall-check --min-length 0.05 --candidate-ranking near-clear
---score-margin 1 --multi-cell-check）。結果のファイルは書き出さない（速さ優先。詳しく見るときは --sweep を使う）。
+--score-margin 1）に、床の上での大きさの確認（--tile-size-check、9.27）を加えたもの。結果のファイルは書き出さない（速さ優先。詳しく見るときは --sweep を使う）。
 
 使い方（yuka_shimon フォルダで）：
   & $env:USERPROFILE\.venvs\yuka_shimon\Scripts\python.exe -u quick_match.py --keep 0 --ransac-mode best --neighbour-check
@@ -80,7 +80,7 @@ def main():
     backend.compare_all(selected_db, [rotate_features(warm, t, c.canvas_size) for t in range(4)], mc)
     det = ag.Config() if args.default_detection else replace(
         ag.Config(), min_length=0.05, wall_check=True, candidate_ranking="near-clear",
-        score_margin=1.0, multi_cell_check=True)
+        score_margin=1.0, tile_size_check=True)
     print(f"準備完了：{len(db_pools)}タイル / 使用率{args.keep:g}% / RANSAC {args.ransac_mode} / "
           f"{backend.name} / 準備{time.perf_counter() - started:.1f}秒", flush=True)
 
